@@ -5,4 +5,5 @@ edition = "2024"
 
 [dependencies]
 macroquad = "0.4"
+image = { version = "0.24", default-features = false, features = ["jpeg", "png"] }
 space_physics = { version = "0.1.0", path = ".." }

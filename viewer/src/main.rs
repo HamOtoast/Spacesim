@@ -1,31 +1,42 @@
-//! Cockpit viewer for space_physics.
+//! Test viewer for space_physics: third-person Apollo CSM, map view, and the
+//! real solar system (elevation, imagery and atmospheres from real data).
 //!
-//! Run: cargo run --release -p viewer
+//! Run from the repository root:   cargo run --release -p viewer
+//! (real data lives in `assets/`; `python3 tools/fetch_assets.py` rebuilds it)
 //!
 //! Screenshot mode (for testing without a display):
-//!   VIEWER_SCREENSHOT=out.png [VIEWER_FRAMES=5] [VIEWER_YAW=deg] [VIEWER_PITCH=deg]
-//!   [VIEWER_ADVANCE=seconds]  [VIEWER_NO_HELP=1]
+//!   VIEWER_SCREENSHOT=out.png  [VIEWER_FRAMES=n]  [VIEWER_TARGET=Mars] [VIEWER_LANDED=1]
+//!   [VIEWER_ALT=m] [VIEWER_MAP=1] [VIEWER_FOCUS=Earth] [VIEWER_MAP_DIST=m]
+//!   [VIEWER_MAP_YAW/PITCH] [VIEWER_CAM_YAW/PITCH/DIST] [VIEWER_ADVANCE=seconds]
+//!   [VIEWER_NO_HELP=1] [VIEWER_THROTTLE=0..1] [VIEWER_STEP=1]
 
-mod cockpit;
-mod scene;
-mod textures;
+mod assets;
+mod hud;
+mod map;
+mod render;
+mod ship;
 
 use macroquad::prelude::*;
+use map::{Focus, MapCamera, Predictor};
+use render::{Renderer, View};
+use space_physics::aero;
+use space_physics::constants::{AU, G0};
 use space_physics::math::{DQuat, DVec3};
 use space_physics::orbit::OrbitalElements;
 use space_physics::presets;
-use space_physics::system::StarSystem;
-use space_physics::universe::{Craft, Universe};
-use space_physics::vessel::{Part, Vessel};
-use space_physics::UniversalTime;
+use space_physics::system::{BodyId, StarSystem};
+use space_physics::trajectory::OrbitalState;
+use space_physics::universe::{Craft, CraftLocation, Universe};
+use space_physics::vessel::Vessel;
 
-const WARPS: [f64; 10] = [1.0, 2.0, 3.0, 4.0, 10.0, 50.0, 100.0, 1_000.0, 10_000.0, 100_000.0];
-const MAX_TORQUE: f64 = 1_200.0; // N·m from reaction wheels
+const WARPS: [f64; 12] = [1.0, 2.0, 3.0, 4.0, 10.0, 50.0, 100.0, 1_000.0, 10_000.0, 100_000.0, 1_000_000.0, 10_000_000.0];
+const MAX_TORQUE: f64 = 12_000.0; // N·m, RCS quads
+const SHIP: usize = 0;
 
 fn window_conf() -> macroquad::conf::Conf {
     macroquad::conf::Conf {
         miniquad_conf: macroquad::miniquad::conf::Conf {
-            window_title: "space_physics — cockpit".into(),
+            window_title: "space_physics — Apollo test viewer".into(),
             window_width: 1600,
             window_height: 900,
             sample_count: 4,
@@ -33,7 +44,7 @@ fn window_conf() -> macroquad::conf::Conf {
             ..Default::default()
         },
         draw_call_vertex_capacity: 70_000,
-        draw_call_index_capacity: 300_000,
+        draw_call_index_capacity: 330_000,
         ..Default::default()
     }
 }
@@ -42,67 +53,216 @@ fn env_f64(name: &str) -> Option<f64> {
     std::env::var(name).ok().and_then(|v| v.parse().ok())
 }
 
-/// Ship in a 420 km, 51.6° orbit, on the day side, nose prograde, roof facing away from Earth.
-fn build_universe() -> Universe {
-    let sys = presets::sol_system();
-    let earth = sys.find("Earth").unwrap();
-    let t0 = UniversalTime::EPOCH;
-    let body = sys.body(earth);
-    let r = body.radius + 420_000.0;
-    let v = (body.mu / r).sqrt();
-    let axis = body.rotation.axis;
-    let (earth_pos, _) = sys.state_relative(earth, StarSystem::ROOT, t0);
-    let sun_from_earth = -earth_pos.normalize();
-    let s_eq = (sun_from_earth - axis * sun_from_earth.dot(axis)).normalize();
-    let e1 = DQuat::from_axis_angle(axis, -0.9).rotate(s_eq);
-    let h = DQuat::from_axis_angle(e1, 51.6f64.to_radians()).rotate(axis);
-    let fwd = h.cross(e1).normalize();
-    let pos = e1 * r;
-    let vel = fwd * v;
-
-    // orientation: nose 25° below the prograde horizon (Earth in the window), roof away from Earth
-    let right = fwd.cross(e1);
-    let nose = DQuat::from_axis_angle(right, -25f64.to_radians()).rotate(fwd);
-    let roof = DQuat::from_axis_angle(right, -25f64.to_radians()).rotate(e1);
-    let q1 = DQuat::from_rotation_arc(DVec3::Y, nose);
-    let z1 = q1.rotate(DVec3::Z);
-    let roll = nose.dot(z1.cross(roof)).atan2(z1.dot(roof));
-    let q = DQuat::from_axis_angle(nose, roll) * q1;
-
-    let mut pod = Part::new("Command pod", None, DVec3::ZERO, 4_000.0, 1.5, 3.0);
-    pod.drag_cd = 0.5;
-    let mut vessel = Vessel::new("Odyssey", vec![pod], earth, pos, vel, q);
-    // start already rotating with the local horizon (matches the HORIZON SAS mode)
-    vessel.body.set_angular_velocity(pos.cross(vel) / pos.length_squared());
-    let mut u = Universe::new(vec![sys]);
-    let id = u.add_craft(Craft::new(vessel, 0));
-    u.crafts[id].loaded = true;
-    u
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SasMode {
+    Stability,
+    Prograde,
+    Retrograde,
+    Normal,
+    AntiNormal,
+    RadialOut,
+    RadialIn,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum SasMode {
-    /// Hold attitude fixed relative to the stars (kill rotation).
-    Stability,
-    /// Hold attitude fixed relative to the local horizon: rotate once per orbit.
-    Horizon,
+impl SasMode {
+    fn next(self) -> Self {
+        use SasMode::*;
+        match self {
+            Stability => Prograde,
+            Prograde => Retrograde,
+            Retrograde => Normal,
+            Normal => AntiNormal,
+            AntiNormal => RadialOut,
+            RadialOut => RadialIn,
+            RadialIn => Stability,
+        }
+    }
+}
+
+fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn new_vessel(frame: BodyId) -> Vessel {
+    let mut v = Vessel::new("Apollo CSM", ship::apollo_parts(), frame, DVec3::new(1e7, 0.0, 0.0), DVec3::ZERO, DQuat::IDENTITY);
+    v.max_control_torque = MAX_TORQUE;
+    v
+}
+
+/// Orientation with the nose (+Y) along `nose` and the vessel's +Z toward `roof`.
+fn orient(nose: DVec3, roof: DVec3) -> DQuat {
+    let nose = nose.normalize();
+    let q1 = DQuat::from_rotation_arc(DVec3::Y, nose);
+    let z1 = q1.rotate(DVec3::Z);
+    let roof = (roof - nose * roof.dot(nose)).normalize_or_zero();
+    let roll = nose.dot(z1.cross(roof)).atan2(z1.dot(roof));
+    DQuat::from_axis_angle(nose, roll) * q1
+}
+
+/// Lowest comfortable circular-orbit altitude: above the terrain and the
+/// draggy part of the atmosphere.
+fn safe_orbit_altitude(sys: &StarSystem, id: BodyId) -> f64 {
+    let b = sys.body(id);
+    let mut alt = b.max_surface_height().max(0.0) + 0.05 * b.radius;
+    if let Some(a) = &b.atmosphere {
+        let mut h = a.bottom_altitude().max(0.0);
+        while h < a.top_altitude && a.sample(h).density > 1e-11 {
+            h += 5_000.0;
+        }
+        alt = alt.max(h);
+    }
+    alt
 }
 
 struct App {
     universe: Universe,
-    ship: usize,
     warp_idx: usize,
-    head_yaw: f64,
-    head_pitch: f64,
-    fovy_deg: f32,
     sas: bool,
     sas_mode: SasMode,
-    show_cockpit: bool,
+    throttle: f64,
+    cam_yaw: f64,
+    cam_pitch: f64,
+    cam_dist: f64,
+    map_mode: bool,
+    map_cam: MapCamera,
+    predictor: Predictor,
     show_help: bool,
     last_mouse: Vec2,
+    targets: Vec<BodyId>,
+    target_idx: usize,
+    status: Option<String>,
 }
 
 impl App {
+    fn sys(&self) -> &StarSystem {
+        &self.universe.systems[0]
+    }
+    fn vessel(&self) -> &Vessel {
+        &self.universe.crafts[SHIP].vessel
+    }
+
+    fn reset_craft(&mut self, v: Vessel) {
+        let c = &mut self.universe.crafts[SHIP];
+        c.vessel = v;
+        c.location = CraftLocation::InSystem(0);
+        c.destroyed = false;
+        c.loaded = true;
+        self.throttle = 0.0;
+        self.warp_idx = 0;
+        self.predictor.invalidate();
+        self.status = None;
+    }
+
+    /// Circular orbit at `alt` with inclination `inc_deg` to the body's equator, on the day side.
+    fn teleport_orbit(&mut self, id: BodyId, alt: Option<f64>, inc_deg: f64) {
+        let t = self.universe.time;
+        let sys = self.sys();
+        let b = sys.body(id);
+        let alt = alt.unwrap_or_else(|| safe_orbit_altitude(sys, id));
+        let r = b.radius + alt;
+        let eq = b.rotation.equator_frame();
+        let (bp, _) = sys.state_relative(id, StarSystem::ROOT, t);
+        let sun = -bp.normalize();
+        let elements = |nu: f64| OrbitalElements {
+            semi_major_axis: r,
+            eccentricity: 0.0,
+            inclination: inc_deg.to_radians(),
+            longitude_of_ascending_node: 0.0,
+            argument_of_periapsis: 0.0,
+            true_anomaly: nu,
+        };
+        // place the ship ~45° from the sub-solar point (day side, long
+        // shadows), preferring a spot above land where the body has an ocean
+        let rot = b.rotation.orientation(t);
+        let score = |nu: f64| {
+            let p = eq.rotate(elements(nu).to_state(b.mu).0).normalize();
+            let sun_err = (p.dot(sun).clamp(-1.0, 1.0).acos() - 45f64.to_radians()).abs();
+            let wet = b.ocean && b.terrain.as_ref().is_some_and(|m| m.sample_dir(rot.conjugate().rotate(p)) < 0.0);
+            sun_err + if wet { 0.6 } else { 0.0 }
+        };
+        let nu = (0..360).map(|k| (k as f64).to_radians()).min_by(|&a, &c| score(a).total_cmp(&score(c))).unwrap();
+        let (p, v) = elements(nu).to_state(b.mu);
+        let (p, v) = (eq.rotate(p), eq.rotate(v));
+        let mut vessel = new_vessel(id);
+        vessel.set_orbital_state(OrbitalState { frame: id, position: p, velocity: v });
+        vessel.body.orientation = orient(v, p);
+        vessel.body.set_angular_velocity(p.cross(v) / p.length_squared());
+        let name = b.name.clone();
+        self.reset_craft(vessel);
+        self.camera_toward_sun();
+        self.status = Some(format!("Teleported to a {:.0} km orbit around {name}", alt / 1e3));
+    }
+
+    /// Swing the chase camera to the sunlit side of the ship.
+    fn camera_toward_sun(&mut self) {
+        let v = self.vessel();
+        let (sun, _) = self.sys().state_relative(StarSystem::ROOT, v.frame, self.universe.time);
+        let up = v.body.position.normalize();
+        let vel_h = v.body.velocity - up * v.body.velocity.dot(up);
+        let fwd = if vel_h.length() > 1.0 {
+            vel_h.normalize()
+        } else {
+            let axis = self.sys().body(v.frame).rotation.axis;
+            (axis - up * axis.dot(up)).normalize_or_zero()
+        };
+        let right = fwd.cross(up);
+        let s = (sun - v.body.position).normalize();
+        // camera offset direction is −fwd·cos(yaw) + right·sin(yaw): put it 35° off the sun line
+        let yaw = s.dot(right).atan2(-s.dot(fwd)).to_degrees();
+        self.cam_yaw = yaw + 35.0;
+    }
+
+    fn teleport_landed(&mut self, id: BodyId) {
+        let b = self.sys().body(id);
+        if b.crush_altitude.is_some() {
+            self.status = Some(format!("{} has no solid surface", b.name));
+            return;
+        }
+        let t = self.universe.time;
+        let rot = b.rotation.orientation(t);
+        let (bp, _) = self.sys().state_relative(id, StarSystem::ROOT, t);
+        let sun_bf = rot.conjugate().rotate(-bp).normalize();
+        let dir = |lat: f64, lon: f64| {
+            let (lat, lon) = (f64::to_radians(lat), f64::to_radians(lon));
+            DVec3::new(lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin())
+        };
+        // famous sites when they're in daylight, else a sunlit (dry) spot
+        let named: Option<(f64, f64, &str)> = match b.name.as_str() {
+            "Earth" => Some((28.573, -80.649, "Kennedy Space Center")),
+            "Moon" => Some((0.674, 23.473, "Tranquility Base")),
+            "Mars" => Some((-4.59, 137.44, "Gale crater")),
+            _ => None,
+        };
+        let score = |lat: f64, lon: f64| {
+            let d = dir(lat, lon);
+            let wet = b.ocean && b.terrain.as_ref().is_some_and(|m| m.sample_dir(d) < 0.0);
+            (d.dot(sun_bf).clamp(-1.0, 1.0).acos() - 40f64.to_radians()).abs() + if wet { 1.0 } else { 0.0 }
+        };
+        let (lat, lon, site) = match named.filter(|&(la, lo, _)| dir(la, lo).dot(sun_bf) > 0.35) {
+            Some((la, lo, n)) => (la, lo, n.to_string()),
+            None => {
+                let mut best = (f64::INFINITY, 0.0, 0.0);
+                for i in -16..=16 {
+                    for j in 0..72 {
+                        let (la, lo) = (i as f64 * 5.0, j as f64 * 5.0 - 180.0);
+                        let sc = score(la, lo);
+                        if sc < best.0 {
+                            best = (sc, la, lo);
+                        }
+                    }
+                }
+                (best.1, best.2, format!("{:.1}°, {:.1}°", best.1, best.2))
+            }
+        };
+        let name = b.name.clone();
+        let mut vessel = new_vessel(id);
+        vessel.place_on_surface(&self.universe.systems[0], id, lat.to_radians(), lon.to_radians(), t);
+        self.reset_craft(vessel);
+        self.camera_toward_sun();
+        self.status = Some(format!("{name}: {site}"));
+    }
+
     fn input(&mut self) {
         if is_key_pressed(KeyCode::Period) {
             self.warp_idx = (self.warp_idx + 1).min(WARPS.len() - 1);
@@ -115,118 +275,277 @@ impl App {
         }
         if is_key_pressed(KeyCode::G) {
             self.sas = true;
-            self.sas_mode = if self.sas_mode == SasMode::Horizon { SasMode::Stability } else { SasMode::Horizon };
-        }
-        if is_key_pressed(KeyCode::F2) {
-            self.show_cockpit = !self.show_cockpit;
+            self.sas_mode = self.sas_mode.next();
         }
         if is_key_pressed(KeyCode::H) {
             self.show_help = !self.show_help;
         }
-        if is_key_pressed(KeyCode::C) {
-            self.head_yaw = 0.0;
-            self.head_pitch = 0.0;
-            self.fovy_deg = 70.0;
+        if is_key_pressed(KeyCode::RightBracket) {
+            self.target_idx = (self.target_idx + 1) % self.targets.len();
         }
+        if is_key_pressed(KeyCode::LeftBracket) {
+            self.target_idx = (self.target_idx + self.targets.len() - 1) % self.targets.len();
+        }
+        if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
+            self.teleport_orbit(self.targets[self.target_idx], None, 28.0);
+        }
+        if is_key_pressed(KeyCode::L) {
+            self.teleport_landed(self.targets[self.target_idx]);
+        }
+        if is_key_pressed(KeyCode::M) {
+            self.map_mode = !self.map_mode;
+            if self.map_mode {
+                self.map_cam.focus = Focus::Ship;
+                self.map_cam.dist = self.vessel().body.position.length() * 3.5;
+            }
+        }
+        if self.map_mode && is_key_pressed(KeyCode::Tab) {
+            // ship → each planet/moon → the Sun → ship
+            let n = self.sys().bodies.len();
+            self.map_cam.focus = match self.map_cam.focus {
+                Focus::Ship => Focus::Body(BodyId(1)),
+                Focus::Body(StarSystem::ROOT) => Focus::Ship,
+                Focus::Body(BodyId(i)) if i + 1 < n => Focus::Body(BodyId(i + 1)),
+                Focus::Body(_) => Focus::Body(StarSystem::ROOT),
+            };
+            self.map_cam.dist = match self.map_cam.focus {
+                Focus::Body(StarSystem::ROOT) => 4.0 * AU,
+                Focus::Body(id) => self.sys().body(id).radius * 8.0,
+                Focus::Ship => self.vessel().body.position.length() * 3.5,
+            };
+        }
+
+        // camera: right-drag orbits, wheel zooms
         let m = vec2(mouse_position().0, mouse_position().1);
         if is_mouse_button_down(MouseButton::Right) {
             let d = m - self.last_mouse;
-            let k = 0.12 * self.fovy_deg as f64 / 70.0;
-            self.head_yaw = (self.head_yaw + d.x as f64 * k).clamp(-110.0, 110.0);
-            self.head_pitch = (self.head_pitch - d.y as f64 * k).clamp(-70.0, 80.0);
+            let (yaw, pitch) = if self.map_mode { (&mut self.map_cam.yaw, &mut self.map_cam.pitch) } else { (&mut self.cam_yaw, &mut self.cam_pitch) };
+            *yaw -= d.x as f64 * 0.3;
+            *pitch = (*pitch + d.y as f64 * 0.3).clamp(-89.0, 89.0);
         }
         self.last_mouse = m;
         let wheel = mouse_wheel().1;
         if wheel != 0.0 {
-            self.fovy_deg = (self.fovy_deg * if wheel > 0.0 { 0.9 } else { 1.0 / 0.9 }).clamp(15.0, 100.0);
-        }
-
-        // ---- attitude control: reaction wheels + rate-damping SAS
-        let warp = WARPS[self.warp_idx];
-        let v = &mut self.universe.crafts[self.ship].vessel;
-        let mut cmd = DVec3::ZERO;
-        if warp <= self.universe.max_physics_warp {
-            let key = |k| if is_key_down(k) { 1.0 } else { 0.0 };
-            cmd.x = key(KeyCode::S) - key(KeyCode::W); // pitch (nose up = +X)
-            cmd.z = key(KeyCode::A) - key(KeyCode::D); // yaw
-            cmd.y = key(KeyCode::E) - key(KeyCode::Q); // roll
-        }
-        let q = v.body.orientation;
-        let omega_local = q.conjugate().rotate(v.body.angular_velocity());
-        let target_world = match self.sas_mode {
-            SasMode::Stability => DVec3::ZERO,
-            // orbital angular rate: (r × v) / |r|²
-            SasMode::Horizon => v.body.position.cross(v.body.velocity) / v.body.position.length_squared(),
-        };
-        let target_local = q.conjugate().rotate(target_world);
-        let damp = v.body.props.inertia.mul_vec(target_local - omega_local) * 3.0;
-        let pick = |c: f64, d: f64| {
-            if c != 0.0 {
-                c * MAX_TORQUE
-            } else if self.sas {
-                d.clamp(-MAX_TORQUE, MAX_TORQUE)
+            let k = if wheel > 0.0 { 0.85 } else { 1.0 / 0.85 };
+            if self.map_mode {
+                let min = match self.map_cam.focus {
+                    Focus::Ship => 30.0,
+                    Focus::Body(id) => self.sys().body(id).radius * 1.05,
+                };
+                self.map_cam.dist = (self.map_cam.dist * k).clamp(min, 2_000.0 * AU);
             } else {
-                0.0
+                self.cam_dist = (self.cam_dist * k).clamp(12.0, 5_000.0);
             }
+        }
+
+        // throttle
+        let dt = get_frame_time() as f64;
+        if is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift) {
+            self.throttle = (self.throttle + 0.6 * dt).min(1.0);
+        }
+        if is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl) {
+            self.throttle = (self.throttle - 0.6 * dt).max(0.0);
+        }
+        if is_key_pressed(KeyCode::Z) {
+            self.throttle = 1.0;
+        }
+        if is_key_pressed(KeyCode::X) {
+            self.throttle = 0.0;
+        }
+
+        // attitude: player torque overrides SAS
+        let key = |k| if is_key_down(k) { 1.0 } else { 0.0 };
+        let cmd = DVec3::new(
+            key(KeyCode::S) - key(KeyCode::W), // pitch
+            key(KeyCode::E) - key(KeyCode::Q), // roll (about the nose axis)
+            key(KeyCode::A) - key(KeyCode::D), // yaw
+        );
+        let (sas, mode, throttle) = (self.sas, self.sas_mode, self.throttle);
+        let frame_omega = self.sys().body(self.vessel().frame).rotation.angular_velocity();
+        let v = &mut self.universe.crafts[SHIP].vessel;
+        v.set_throttle(throttle);
+        let (p, vel) = (v.body.position, v.body.velocity);
+        // low and slow: prograde is relative to the (rotating) surface
+        let surface_vel = vel - frame_omega.cross(p);
+        let ref_vel = if surface_vel.length() < 0.9 * vel.length() { surface_vel } else { vel };
+        let h = p.cross(vel);
+        v.attitude_hold = None;
+        v.control_torque = DVec3::ZERO;
+        if cmd.length() > 0.0 {
+            v.control_torque = cmd * MAX_TORQUE;
+        } else if sas {
+            let target = match mode {
+                SasMode::Stability => None,
+                SasMode::Prograde => Some(ref_vel),
+                SasMode::Retrograde => Some(-ref_vel),
+                SasMode::Normal => Some(h),
+                SasMode::AntiNormal => Some(-h),
+                SasMode::RadialOut => Some(p),
+                SasMode::RadialIn => Some(-p),
+            };
+            match target {
+                Some(dir) if dir.length() > 1e-6 => v.attitude_hold = Some(dir.normalize()),
+                _ => {
+                    // stability: kill rotation (rate damping)
+                    let q = v.body.orientation;
+                    let w_local = q.conjugate().rotate(v.body.angular_velocity());
+                    let t = v.body.props.inertia.mul_vec(-w_local) * 3.0;
+                    let l = t.length();
+                    v.control_torque = if l > MAX_TORQUE { t * (MAX_TORQUE / l) } else { t };
+                }
+            }
+        }
+    }
+
+    /// Chase-camera position (relative to the ship's frame body) and view.
+    fn chase_view(&self) -> (DVec3, View) {
+        let v = self.vessel();
+        let target = v.body.position;
+        let up = target.normalize();
+        let vel_h = v.body.velocity - up * v.body.velocity.dot(up);
+        let fwd = if vel_h.length() > 1.0 {
+            vel_h.normalize()
+        } else {
+            let axis = self.sys().body(v.frame).rotation.axis;
+            let n = axis - up * axis.dot(up);
+            if n.length() > 1e-6 { n.normalize() } else { up.any_orthonormal() }
         };
-        v.control_torque = DVec3::new(pick(cmd.x, damp.x), pick(cmd.y, damp.y), pick(cmd.z, damp.z));
+        let right = fwd.cross(up);
+        let (y, p) = (self.cam_yaw.to_radians(), self.cam_pitch.to_radians());
+        let dir = -fwd * (p.cos() * y.cos()) + right * (p.cos() * y.sin()) + up * p.sin();
+        let cam = target + dir * self.cam_dist;
+        (cam, View::looking(target - cam, up, 60f32.to_radians()))
     }
 
-    fn view(&self) -> scene::View {
-        let q = self.universe.crafts[self.ship].vessel.body.orientation;
-        let (y, p) = (self.head_yaw.to_radians(), self.head_pitch.to_radians());
-        let f = DVec3::new(y.sin() * p.cos(), y.cos() * p.cos(), p.sin());
-        let u = DVec3::new(-y.sin() * p.sin(), -y.cos() * p.sin(), p.cos());
-        let forward = q.rotate(f);
-        let up = q.rotate(u);
-        scene::View { forward, up, right: forward.cross(up), fovy: self.fovy_deg.to_radians() }
+    fn map_view(&self) -> (DVec3, View) {
+        let sys = self.sys();
+        let v = self.vessel();
+        let t = self.universe.time;
+        let focus = match self.map_cam.focus {
+            Focus::Ship => v.body.position,
+            Focus::Body(id) => sys.state_relative(id, v.frame, t).0,
+        };
+        let (y, p) = (self.map_cam.yaw.to_radians(), self.map_cam.pitch.to_radians());
+        let dir = DVec3::new(p.cos() * y.cos(), p.cos() * y.sin(), p.sin());
+        let cam = focus + dir * self.map_cam.dist;
+        (cam, View::looking(focus - cam, DVec3::Z, 50f32.to_radians()))
     }
 
-    fn readout(&self, in_shadow: bool) -> cockpit::Readout {
+    /// Sky colour, star visibility and "daylight amount" at the camera.
+    fn sky(&self, cam: DVec3) -> (Color, f32, f32) {
+        let space = (Color::new(0.0, 0.0, 0.003, 1.0), 1.0, 0.0);
+        let sys = self.sys();
+        let v = self.vessel();
+        let b = sys.body(v.frame);
+        let Some(atmo) = &b.atmosphere else { return space };
+        let alt = cam.length() - b.radius;
+        if alt > atmo.top_altitude {
+            return space;
+        }
+        let p = atmo.sample(alt).pressure;
+        let thick = 1.0 - (-p / 8_000.0).exp();
+        let (bp, _) = sys.state_relative(StarSystem::ROOT, v.frame, self.universe.time);
+        let sun_elev = cam.normalize().dot((bp - cam).normalize());
+        let day = smoothstep(-0.12, 0.12, sun_elev);
+        let sunset = smoothstep(-0.12, 0.0, sun_elev) * smoothstep(0.3, 0.02, sun_elev);
+        let c = atmo.color;
+        let k = (thick * day) as f32;
+        let s = (sunset * thick) as f32;
+        let tint = Color::new(
+            (c[0] * k * 0.75 + s * 0.55).min(1.0),
+            (c[1] * k * 0.75 + s * 0.25).min(1.0),
+            (c[2] * k * 0.75 + s * 0.08).min(1.0),
+            1.0,
+        );
+        (tint, (1.0 - (thick * day * 1.6).min(0.98)) as f32, k)
+    }
+
+    fn sun_occluded(&self, from: DVec3) -> bool {
+        let sys = self.sys();
+        let v = self.vessel();
+        let pos = sys.positions_relative_to(v.frame, self.universe.time);
+        let to_sun = pos[0] - from;
+        let dir = to_sun.normalize();
+        sys.bodies.iter().enumerate().skip(1).any(|(i, b)| {
+            let c = pos[i] - from;
+            let tc = c.dot(dir);
+            tc > 0.0 && tc < to_sun.length() && (c - dir * tc).length() < b.radius
+        })
+    }
+
+    fn telemetry(&self) -> hud::Telemetry {
         let u = &self.universe;
-        let c = &u.crafts[self.ship];
+        let sys = self.sys();
+        let c = &u.crafts[SHIP];
         let v = &c.vessel;
-        let sys = &u.systems[0];
-        let body = sys.body(v.frame);
-        let (pos, vel) = (v.body.position, v.body.velocity);
-        let el = OrbitalElements::from_state(body.mu, pos, vel);
-        let h = pos.cross(vel);
-        let axis = body.rotation.axis;
-        let up = pos.normalize();
+        let b = sys.body(v.frame);
+        let t = u.time;
+        let (p, vel) = (v.body.position, v.body.velocity);
+        let el = OrbitalElements::from_state(b.mu, p, vel);
+        let (lat, lon, alt) = sys.lat_lon_alt(v.frame, p, t);
+        let ground = sys.surface_height_at(v.frame, p, t);
+        let surface_vel = vel - sys.surface_velocity(v.frame, p);
+        let up = p.normalize();
+        let axis = b.rotation.axis;
+        let h = p.cross(vel);
         let q = v.body.orientation;
         let (fwd, right, top) = (q.rotate(DVec3::Y), q.rotate(DVec3::X), q.rotate(DVec3::Z));
         let north = (axis - up * axis.dot(up)).normalize_or_zero();
         let east = north.cross(up);
-        let period = el.period(body.mu);
-        let time_to_ap = if el.eccentricity < 1.0 && el.eccentricity > 1e-4 {
-            let e = el.eccentricity;
-            let ea = 2.0 * (((1.0 - e) / (1.0 + e)).sqrt() * (el.true_anomaly / 2.0).tan()).atan();
-            let m = ea - e * ea.sin();
-            let n = std::f64::consts::TAU / period;
-            Some((std::f64::consts::PI - m).rem_euclid(std::f64::consts::TAU) / n)
+        // Apollo heat shield: 4.69 m nose radius
+        let atmo = b.atmosphere.as_ref().filter(|a| alt < a.top_altitude).map(|a| {
+            let s = a.sample(alt);
+            let r = aero::drag(&s, surface_vel, 1.2, 12.0, 4.69);
+            (s.pressure, s.density, s.temperature, r.mach, r.dynamic_pressure, r.heat_flux)
+        });
+        let pressure = atmo.map_or(0.0, |a| a.0);
+        let (thrust_vec, _) = v.thrust(pressure);
+        let mass = v.mass();
+        let g_local = b.mu / p.length_squared();
+        let isp = v.parts[0].engine.map_or(1.0, |e| e.isp(pressure));
+        let delta_v = isp * G0 * (mass / (mass - v.propellant())).ln();
+        let period = (el.eccentricity < 1.0).then(|| el.period(b.mu));
+        let sas = if self.sas { format!("{:?}", self.sas_mode).to_uppercase() } else { "OFF".to_string() };
+        let status = if c.destroyed {
+            Some("DESTROYED - press Enter (orbit) or L (landed) to teleport".to_string())
+        } else if v.landed.is_some() {
+            Some(format!("LANDED  {}", self.status.clone().unwrap_or_default()))
         } else {
-            None
+            self.status.clone()
         };
-        cockpit::Readout {
-            body_name: body.name.clone(),
-            altitude: pos.length() - body.radius,
-            orbital_speed: vel.length(),
-            surface_speed: (vel - sys.surface_velocity(v.frame, pos)).length(),
-            apoapsis: el.apoapsis() - body.radius,
-            periapsis: el.periapsis() - body.radius,
-            inclination_deg: (h.dot(axis) / h.length()).clamp(-1.0, 1.0).acos().to_degrees(),
-            period,
-            time_to_ap,
-            pitch_deg: fwd.dot(up).clamp(-1.0, 1.0).asin().to_degrees(),
-            roll_deg: (-right.dot(up)).atan2(top.dot(up)).to_degrees(),
-            heading_deg: fwd.dot(east).atan2(fwd.dot(north)).to_degrees(),
-            ut: u.time.as_f64(),
+        let radar = alt - ground;
+        hud::Telemetry {
+            date: hud::fmt_date(t.as_f64()),
             warp: WARPS[self.warp_idx],
             on_rails: WARPS[self.warp_idx] > u.max_physics_warp,
-            sas: if !self.sas { "OFF" } else if self.sas_mode == SasMode::Horizon { "HORIZON" } else { "STABILITY" },
-            in_shadow,
-            rotation_rate_dps: v.body.angular_velocity().length().to_degrees(),
-            ship_clock_lag: u.time.as_f64() - c.proper_time,
+            body: b.name.clone(),
+            altitude: alt,
+            terrain_alt: (b.crush_altitude.is_none() && radar < 200_000.0).then_some(radar),
+            lat: lat.to_degrees(),
+            lon: lon.to_degrees(),
+            orbital_speed: vel.length(),
+            surface_speed: surface_vel.length(),
+            vertical_speed: vel.dot(up),
+            apoapsis: el.apoapsis() - b.radius,
+            periapsis: el.periapsis() - b.radius,
+            eccentricity: el.eccentricity,
+            inclination: (h.dot(axis) / h.length()).clamp(-1.0, 1.0).acos().to_degrees(),
+            period,
+            atmo: atmo.map(|a| (a.0, a.1, a.2, a.3, a.4)),
+            heat_flux: atmo.map_or(0.0, |a| a.5),
+            throttle: self.throttle,
+            thrust: thrust_vec.length(),
+            twr: thrust_vec.length() / (mass * g_local),
+            mass,
+            propellant: v.propellant(),
+            delta_v,
+            sas,
+            pitch: fwd.dot(up).clamp(-1.0, 1.0).asin().to_degrees(),
+            roll: (-right.dot(up)).atan2(top.dot(up)).to_degrees(),
+            heading: fwd.dot(east).atan2(fwd.dot(north)).to_degrees(),
+            status,
+            teleport_target: sys.body(self.targets[self.target_idx]).name.clone(),
+            landed: v.landed.is_some(),
         }
     }
 }
@@ -234,28 +553,75 @@ impl App {
 #[macroquad::main(window_conf)]
 async fn main() {
     let screenshot = std::env::var("VIEWER_SCREENSHOT").ok();
-    let shot_frames = env_f64("VIEWER_FRAMES").unwrap_or(5.0) as u32;
+    let shot_frames = env_f64("VIEWER_FRAMES").unwrap_or(4.0) as u32;
 
-    let mut universe = build_universe();
-    if let Some(adv) = env_f64("VIEWER_ADVANCE") {
-        universe.warp = 1_000.0;
-        universe.advance(adv / 1_000.0);
-        universe.warp = 1.0;
-    }
-    let mut scene = scene::Scene::new(&universe.systems[0]);
+    let dir = assets::asset_dir();
+    let sys = match &dir {
+        Some(d) => presets::sol_system_with_terrain(d),
+        None => {
+            eprintln!("assets/ not found: running without real elevation/imagery (run tools/fetch_assets.py)");
+            presets::sol_system()
+        }
+    };
+    let earth = sys.find("Earth").unwrap();
+    let targets = presets::body_ids(&sys);
+    let mut renderer = Renderer::new(&sys, dir.as_deref());
+    let mut ship_model = ship::ShipModel::new();
+    let orbit_lines = map::OrbitLines::new(&sys);
+
+    let mut universe = Universe::new(vec![sys]);
+    let id = universe.add_craft(Craft::new(new_vessel(earth), 0));
+    universe.crafts[id].loaded = true;
     let mut app = App {
         universe,
-        ship: 0,
         warp_idx: 0,
-        head_yaw: env_f64("VIEWER_YAW").unwrap_or(0.0),
-        head_pitch: env_f64("VIEWER_PITCH").unwrap_or(0.0),
-        fovy_deg: 70.0,
         sas: true,
-        sas_mode: SasMode::Horizon,
-        show_cockpit: true,
+        sas_mode: SasMode::Prograde,
+        throttle: 0.0,
+        cam_yaw: env_f64("VIEWER_CAM_YAW").unwrap_or(-35.0),
+        cam_pitch: env_f64("VIEWER_CAM_PITCH").unwrap_or(22.0),
+        cam_dist: env_f64("VIEWER_CAM_DIST").unwrap_or(32.0),
+        map_mode: false,
+        map_cam: MapCamera { focus: Focus::Ship, yaw: -60.0, pitch: 35.0, dist: 2.5e7 },
+        predictor: Predictor::new(),
         show_help: std::env::var("VIEWER_NO_HELP").is_err(),
         last_mouse: vec2(mouse_position().0, mouse_position().1),
+        target_idx: targets.iter().position(|&b| b == earth).unwrap_or(0),
+        targets,
+        status: None,
     };
+    // Apollo 11 parking orbit: 185 km, 32.5°
+    app.teleport_orbit(earth, Some(185_000.0), 32.5);
+
+    if let Ok(name) = std::env::var("VIEWER_TARGET")
+        && let Some(id) = app.sys().find(&name) {
+            app.target_idx = app.targets.iter().position(|&b| b == id).unwrap_or(0);
+            if std::env::var("VIEWER_LANDED").is_ok() {
+                app.teleport_landed(id);
+            } else {
+                app.teleport_orbit(id, env_f64("VIEWER_ALT"), 28.0);
+            }
+        }
+    if let Some(th) = env_f64("VIEWER_THROTTLE") {
+        app.throttle = th;
+        app.universe.crafts[SHIP].vessel.set_throttle(th);
+    }
+    if let Some(adv) = env_f64("VIEWER_ADVANCE") {
+        app.universe.warp = 1_000.0;
+        app.universe.advance(adv / 1_000.0);
+        app.universe.warp = 1.0;
+    }
+    if std::env::var("VIEWER_MAP").is_ok() {
+        app.map_mode = true;
+        app.map_cam.dist = app.vessel().body.position.length() * 3.5;
+        if let Some(id) = std::env::var("VIEWER_FOCUS").ok().and_then(|n| app.sys().find(&n)) {
+            app.map_cam.focus = Focus::Body(id);
+            app.map_cam.dist = app.sys().body(id).radius * 8.0;
+        }
+        app.map_cam.dist = env_f64("VIEWER_MAP_DIST").unwrap_or(app.map_cam.dist);
+        app.map_cam.yaw = env_f64("VIEWER_MAP_YAW").unwrap_or(app.map_cam.yaw);
+        app.map_cam.pitch = env_f64("VIEWER_MAP_PITCH").unwrap_or(app.map_cam.pitch);
+    }
 
     let mut frame = 0u32;
     loop {
@@ -264,45 +630,69 @@ async fn main() {
         }
         app.input();
         app.universe.warp = WARPS[app.warp_idx];
-        app.universe.advance(get_frame_time().min(0.1) as f64);
-
-        let view = app.view();
-        let (frame_body, ship_pos, ship_vel, ship_fwd, t) = {
-            let v = &app.universe.crafts[app.ship].vessel;
-            (v.frame, v.body.position, v.body.velocity, v.body.orientation.rotate(DVec3::Y), app.universe.time)
-        };
-        let info = scene.draw(&app.universe.systems[0], frame_body, ship_pos, t, &view);
-
-        // HUD markers projected into the window
-        let pro = Color::new(0.85, 0.95, 0.2, 0.9);
-        if let Some(p) = view.project(ship_vel) {
-            scene::draw_marker_prograde(p, pro, false);
+        if screenshot.is_none() || std::env::var("VIEWER_STEP").is_ok() {
+            app.universe.advance(get_frame_time().min(0.1) as f64);
         }
-        if let Some(p) = view.project(-ship_vel) {
-            scene::draw_marker_prograde(p, pro, true);
-        }
-        if let Some(p) = view.project(ship_fwd) {
-            if (p - vec2(screen_width(), screen_height()) * 0.5).length() > 2.0 {
-                draw_circle_lines(p.x, p.y, 6.0, 1.5, Color::new(1.0, 0.6, 0.2, 0.9)); // nose when looking around
-            } else {
-                cockpit::draw_crosshair(Color::new(1.0, 0.6, 0.2, 0.8));
-            }
+        if app.universe.crafts[SHIP].destroyed {
+            app.warp_idx = 0;
         }
 
-        if app.show_cockpit {
-            cockpit::draw_frame();
-            cockpit::draw_instruments(&app.readout(!info.sun_visible), &app.universe.crafts[app.ship].vessel.name);
+        let t = app.universe.time;
+        let (frame_body, ship_pos) = (app.vessel().frame, app.vessel().body.position);
+        if app.map_mode {
+            let v = app.vessel();
+            let (state, mass) = (v.orbital_state(), v.mass());
+            app.predictor.poll(&app.universe.systems[0], state, mass, t, get_time());
         }
+
+        let (cam, view) = if app.map_mode { app.map_view() } else { app.chase_view() };
+        let (sky_tint, star_b, daylight) = if app.map_mode { (Color::new(0.0, 0.0, 0.003, 1.0), 0.8, 0.0) } else { app.sky(cam) };
+        let info = renderer.draw_scaled(&app.universe.systems[0], frame_body, cam, t, &view, sky_tint, star_b);
+
+        // pass B: true scale (local terrain + the ship)
+        Renderer::clear_depth();
+        let far = info.patch_far.unwrap_or(0.0).max(((ship_pos - cam).length() * 3.0) as f32 + 1_000.0);
+        set_camera(&Renderer::true_scale_camera(&view, far));
+        renderer.draw_patch(&app.universe.systems[0], frame_body, cam, t);
+        if !app.universe.crafts[SHIP].destroyed {
+            let (sun_pos, _) = app.sys().state_relative(StarSystem::ROOT, frame_body, t);
+            let sun_dir = (sun_pos - ship_pos).normalize();
+            let lit = if app.sun_occluded(ship_pos) { 0.0 } else { 1.0 };
+            let ambient = vec3(0.035, 0.037, 0.045) + vec3(sky_tint.r, sky_tint.g, sky_tint.b) * (0.3 + 0.3 * daylight);
+            // planet-shine: the lit planet below reflects sunlight back up
+            let b = app.sys().body(frame_body);
+            let down = -ship_pos.normalize();
+            let lit_below = (-down).dot(sun_pos.normalize()).max(0.0) as f32;
+            let size = (b.radius / ship_pos.length()).powi(2) as f32;
+            let c = b.atmosphere.as_ref().map_or(b.color, |a| a.color);
+            let k = 0.35 * lit_below * size;
+            ship_model.draw(app.vessel(), cam, sun_dir, lit, ambient, (down, vec3(c[0] * k + 0.6 * k, c[1] * k + 0.6 * k, c[2] * k + 0.6 * k)));
+        }
+        set_default_camera();
+
+        if app.map_mode {
+            let v = app.vessel();
+            let ship_info = map::ShipInfo { frame: v.frame, position: v.body.position, velocity: v.body.velocity };
+            map::draw_overlay(&app.universe.systems[0], frame_body, cam, &view, t, &orbit_lines, &ship_info, app.predictor.latest.as_ref(), app.map_cam.focus);
+        }
+        hud::draw_panel(&app.telemetry(), app.map_mode);
         if app.show_help {
-            cockpit::draw_help((screen_height() / 50.0).max(11.0));
+            hud::draw_help();
         }
-        draw_text(&format!("{} fps", get_fps()), 8.0, screen_height() - 8.0, 16.0, Color::new(1.0, 1.0, 1.0, 0.35));
+        if !renderer.have_real_data {
+            draw_text("assets/ missing - run: python3 tools/fetch_assets.py", 14.0, screen_height() - 30.0, 18.0, ORANGE);
+        }
+        draw_text(format!("{} fps", get_fps()), screen_width() - 70.0, 20.0, 16.0, Color::new(1.0, 1.0, 1.0, 0.35));
 
         frame += 1;
         if let Some(path) = &screenshot {
-            if frame >= shot_frames {
+            let waiting = app.map_mode && app.predictor.latest.is_none() && frame < 3_000;
+            if frame >= shot_frames && !waiting {
                 get_screen_data().export_png(path);
                 break;
+            }
+            if waiting {
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
         next_frame().await;

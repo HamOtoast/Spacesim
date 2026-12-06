@@ -4,36 +4,92 @@ The physics core for a spaceflight game with interplanetary and interstellar tra
 It is written in pure Rust, uses `f64` everywhere, has no dependencies and works with any engine.
 
 ```bash
-cargo test --release                       # 33 unit + 5 end-to-end scenario tests
+cargo test --release                       # 36 unit + 7 end-to-end / real-data tests
 cargo run --release --example launch       # launch → orbit, with a burn under time warp
 ```
 
-## Cockpit viewer
+## Test viewer: Apollo CSM, map view, the real solar system
 
 ```bash
-cargo run --release -p viewer
+cargo run --release -p viewer          # run from the repository root so it finds assets/
 ```
 
-![day](docs/cockpit-day.png)
+![burn](docs/burn.jpg)
 
-You start in a 420 km, 51.6° orbit (ISS-like) with Earth in the window.
+You start in Apollo 11's 185 km, 32.5° Earth parking orbit, flying an Apollo Command/Service Module
+built at real size (3.9 m wide, 11 m long, 30 t, SPS engine 91 kN / Isp 314 s). The chase camera
+orbits the ship.
 
 | Key | Action |
 |---|---|
-| W/S, A/D, Q/E | pitch, yaw, roll (reaction wheels) |
+| W/S, A/D, Q/E | pitch, yaw, roll (RCS) |
+| Shift / Ctrl, Z, X | throttle up / down, full, cut |
 | T | SAS on/off |
-| G | SAS mode: **HORIZON** (keeps the view of Earth steady through the orbit) / **STABILITY** (holds attitude against the stars) |
-| `,` / `.` | time warp down / up (×1 … ×100 000; full physics up to ×4, on rails beyond that) |
-| Right-drag, wheel, C | look around, zoom, re-centre |
-| F2, H, Esc | hide cockpit, hide help, quit |
+| G | SAS mode: stability / prograde / retrograde / normal / anti-normal / radial out / radial in |
+| `,` / `.` | time warp (full physics up to ×4; N-body "rails" with engines still running beyond that, up to ×10⁷) |
+| M | map view |
+| Tab | map focus: ship → each planet and moon → Sun |
+| Right-drag, wheel | orbit the camera, zoom |
+| `[` / `]` | choose a body |
+| Enter | teleport into a low orbit around that body (for testing) |
+| L | teleport to a sunlit landing site on it (Kennedy, Tranquility Base and Gale crater when in daylight) |
+| H, Esc | help, quit |
 
-The viewer only reads physics state. Positions are made camera-relative in `f64` before anything
-becomes `f32`. Planets are drawn in *scaled space*: their direction and apparent size are exact,
-while their depth is compressed with a log curve so a 1 m cockpit and a planet 150 million km away
-share one depth buffer. Textures are procedural. Night-side city lights add detail in the shader,
-so they stay sharp at any distance.
+| | |
+|---|---|
+| ![map](docs/map.jpg) Map view: the orange line is the ship's predicted **N-body** trajectory, computed in a background thread | ![system](docs/system.jpg) The inner solar system at J2000 |
+| ![mars](docs/mars.jpg) Mars from 195 km: MOLA elevation with the thin CO₂ atmosphere | ![moon](docs/moon_landed.jpg) Landed on LOLA terrain |
+| ![saturn](docs/saturn.jpg) Saturn's rings, with the planet's shadow | ![jupiter](docs/jupiter.jpg) Jupiter and the Galilean moons |
 
-![night](docs/cockpit-night.png)
+### Real-world data
+
+Everything in `presets::sol_system()` is real data at the J2000 epoch:
+
+- **Orbits:** JPL mean elements for the 8 planets and Pluto, and JPL mean elements for 15 major moons
+  (referred to each parent's equator).
+- **Gravity:** GM, radius and **J2** (oblateness) for every body. Vessels feel J2, so orbits around Earth
+  precess at the real ≈5°/day (tested).
+- **Rotation:** IAU WGCCRE pole and prime-meridian models, so the map grid, day and night, and landing sites
+  line up with reality.
+- **Atmospheres:** each one is a hydrostatic table integrated from measured temperature and molar-mass profiles:
+  - Earth: US Standard 1976 plus the thermosphere
+  - Venus: VIRA
+  - Mars: Viking / Pathfinder profile
+  - Titan: Huygens
+  - Jupiter: Galileo probe
+  - Saturn, Uranus and Neptune: Voyager and Cassini profiles
+  - Pluto: New Horizons
+  - Triton: Voyager 2
+
+  Gas giants have no surface: their altitude is measured from the 1-bar level, and the probe is crushed
+  150 km below it. Tests check the tables against published values, such as Venus at 1 bar near 50 km and Titan's 5.4 kg/m³ surface density.
+- **Elevation** (used by both the physics and the renderer):
+  - Earth: NOAA ETOPO1, with the ocean as the surface
+  - Moon: LRO LOLA
+  - Mars: MGS MOLA
+
+  Landing, crashing and impact prediction all use the real terrain height.
+- **Imagery:** Solar System Scope textures (CC BY 4.0, based on NASA data). On Earth these include the
+  day map, clouds and night lights, plus the Milky Way sky in galactic coordinates.
+
+`assets/` already holds the converted data, about 26 MB at 2048×1024 elevation.
+To rebuild it from the original sources:
+
+```bash
+python3 tools/fetch_assets.py
+```
+
+The Venus (Magellan) and Mercury (MESSENGER) elevation maps are on the USGS server, which refused
+automated downloads when this was built. The script will add them if it can reach that server.
+
+### How it renders
+
+Positions are made camera-relative in `f64` before anything becomes `f32`. Each frame has two passes:
+
+1. **Scaled space:** every planet has an exact direction and apparent size, but its depth is compressed
+   logarithmically. This lets one depth buffer hold a ship 30 m away and a planet 1.4 billion km away.
+2. The depth buffer is cleared, then the **true-scale** pass draws the ship and, when you are low, a
+   polar-grid patch of real terrain under the camera with distance-based haze.
 
 ## KSP problems and how this core fixes them
 
@@ -95,5 +151,8 @@ The core never reads `f32` back, so the renderer can be swapped at any time.
 - Under warp, burns hold attitude inertially. Prograde tracking (`ProgradeBurn`) and maneuver-node guidance
   are easy to add as `ThrustModel` implementations.
 - Rotation during very long warps is capped at 20,000 substeps per advance.
-- Terrain is a sphere. Height maps would plug into `check_ground` and `lat_lon_alt`.
-- `presets.rs` uses real Sol and Proxima Centauri data for testing. Replace it with your own systems.
+- Terrain is a height map on a sphere: there is no ellipsoid, and ground contact uses one height sample under
+  the vessel instead of a slope-aware contact patch.
+- Moon orbits are fixed Keplerian ellipses. Real moons precess, so their positions drift away from the
+  true ephemeris over years.
+- `presets.rs` uses real Sol and Proxima Centauri data. Add your own systems alongside it.
