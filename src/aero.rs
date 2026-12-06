@@ -10,22 +10,38 @@
 
 use crate::constants::R_GAS;
 use crate::math::DVec3;
+use std::sync::Arc;
 
+/// One row of a precomputed atmosphere table.
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AtmoRow {
+    pub altitude: f64,
+    pub ln_pressure: f64,
+    pub temperature: f64,
+    pub molar_mass: f64,
+}
+
+/// A measured temperature profile point: altitude [m], temperature [K],
+/// mean molar mass [kg/mol].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProfilePoint(pub f64, pub f64, pub f64);
+
+/// Real-world atmosphere: a hydrostatic table integrated from a measured
+/// temperature (and molar-mass) profile. Altitudes are relative to the body's
+/// reference radius, so gas giants (reference = 1 bar level) have tables that
+/// extend to negative altitudes.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Atmosphere {
+    /// Reference pressure at altitude 0 [Pa]
     pub surface_pressure: f64,
-    /// Pressure scale height [m]
-    pub scale_height: f64,
-    pub surface_temperature: f64,
-    /// Temperature lapse rate [K/m] (positive = cooler with altitude)
-    pub lapse_rate: f64,
-    pub min_temperature: f64,
     /// Altitude above which the atmosphere is treated as vacuum [m]
     pub top_altitude: f64,
-    /// Mean molar mass [kg/mol]
-    pub molar_mass: f64,
     /// Ratio of specific heats
     pub gamma: f64,
+    /// Visual tint (linear RGB) for renderers.
+    pub color: [f32; 3],
+    rows: Arc<[AtmoRow]>,
+    p_top: f64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -36,33 +52,92 @@ pub struct AtmoSample {
     pub speed_of_sound: f64,
 }
 
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
 impl Atmosphere {
-    pub fn earth_like() -> Self {
-        Self {
-            surface_pressure: 101_325.0,
-            scale_height: 8_500.0,
-            surface_temperature: 288.15,
-            lapse_rate: 0.0065,
-            min_temperature: 216.65,
-            top_altitude: 140_000.0,
-            molar_mass: 0.028_964_4,
-            gamma: 1.4,
+    /// Integrate dp/dh = -p·M·g(h)/(R·T) with inverse-square gravity, from
+    /// pressure `p0` at altitude 0 both upward and downward through the profile.
+    pub fn from_profile(p0: f64, surface_gravity: f64, radius: f64, gamma: f64, color: [f32; 3], profile: &[ProfilePoint]) -> Self {
+        assert!(profile.len() >= 2);
+        let interp = |h: f64| -> (f64, f64) {
+            let i = profile.partition_point(|p| p.0 <= h).clamp(1, profile.len() - 1);
+            let (a, b) = (profile[i - 1], profile[i]);
+            let t = ((h - a.0) / (b.0 - a.0)).clamp(0.0, 1.0);
+            (lerp(a.1, b.1, t), lerp(a.2, b.2, t))
+        };
+        let g = |h: f64| surface_gravity * (radius / (radius + h)).powi(2);
+        let dlnp = |h: f64| {
+            let (t, m) = interp(h);
+            -m * g(h) / (R_GAS * t)
+        };
+        let lo = profile[0].0.min(0.0);
+        let hi = profile[profile.len() - 1].0;
+        let step = ((hi - lo) / 4000.0).max(10.0);
+        let row = |h: f64, lnp: f64| {
+            let (t, m) = interp(h);
+            AtmoRow { altitude: h, ln_pressure: lnp, temperature: t, molar_mass: m }
+        };
+        // RK4 in ln p
+        let rk4 = |h: f64, lnp: f64, dh: f64| {
+            let k1 = dlnp(h);
+            let k2 = dlnp(h + dh * 0.5);
+            let k4 = dlnp(h + dh);
+            lnp + dh * (k1 + 4.0 * k2 + k4) / 6.0
+        };
+        let mut down = Vec::new();
+        let (mut h, mut lnp) = (0.0, p0.ln());
+        while h > lo {
+            let dh = (-step).max(lo - h);
+            lnp = rk4(h, lnp, dh);
+            h += dh;
+            down.push(row(h, lnp));
         }
+        down.reverse();
+        let mut rows = down;
+        let (mut h, mut lnp) = (0.0, p0.ln());
+        rows.push(row(0.0, lnp));
+        while h < hi {
+            let dh = step.min(hi - h);
+            lnp = rk4(h, lnp, dh);
+            h += dh;
+            rows.push(row(h, lnp));
+        }
+        let p_top = rows.last().unwrap().ln_pressure.exp();
+        Self { surface_pressure: p0, top_altitude: hi, gamma, color, rows: rows.into(), p_top }
+    }
+
+    /// Lowest tabulated altitude (deepest point for gas giants).
+    pub fn bottom_altitude(&self) -> f64 {
+        self.rows[0].altitude
+    }
+
+    /// The sea-level-ish standard atmosphere (kept for tests / fictional bodies).
+    pub fn earth_like() -> Self {
+        crate::presets::atmospheres::earth()
     }
 
     pub fn sample(&self, altitude: f64) -> AtmoSample {
-        let h = altitude.max(0.0);
-        let temperature = (self.surface_temperature - self.lapse_rate * h).max(self.min_temperature);
-        if h >= self.top_altitude {
-            return AtmoSample { pressure: 0.0, density: 0.0, temperature, speed_of_sound: 0.0 };
+        if altitude >= self.top_altitude {
+            let r = self.rows[self.rows.len() - 1];
+            return AtmoSample { pressure: 0.0, density: 0.0, temperature: r.temperature, speed_of_sound: 0.0 };
         }
-        // exponential, shifted so it reaches exactly 0 at the top (continuous)
-        let e_top = (-self.top_altitude / self.scale_height).exp();
-        let p = self.surface_pressure * ((-h / self.scale_height).exp() - e_top) / (1.0 - e_top);
-        let r_specific = R_GAS / self.molar_mass;
-        let density = p / (r_specific * temperature);
+        let h = altitude.max(self.rows[0].altitude);
+        let i = self.rows.partition_point(|r| r.altitude <= h).clamp(1, self.rows.len() - 1);
+        let (a, b) = (self.rows[i - 1], self.rows[i]);
+        let t = ((h - a.altitude) / (b.altitude - a.altitude)).clamp(0.0, 1.0);
+        let temperature = lerp(a.temperature, b.temperature, t);
+        let molar_mass = lerp(a.molar_mass, b.molar_mass, t);
+        let p_raw = lerp(a.ln_pressure, b.ln_pressure, t).exp();
+        // remove the residual pressure at the top linearly so drag goes
+        // continuously to exactly zero at the boundary
+        let frac = ((h - self.rows[0].altitude) / (self.top_altitude - self.rows[0].altitude)).clamp(0.0, 1.0);
+        let pressure = (p_raw - self.p_top * frac).max(0.0);
+        let r_specific = R_GAS / molar_mass;
+        let density = pressure / (r_specific * temperature);
         let speed_of_sound = (self.gamma * r_specific * temperature).sqrt();
-        AtmoSample { pressure: p, density, temperature, speed_of_sound }
+        AtmoSample { pressure, density, temperature, speed_of_sound }
     }
 }
 
@@ -121,6 +196,14 @@ mod tests {
         let sl = a.sample(0.0);
         assert!((sl.density - 1.225).abs() < 0.01, "{}", sl.density);
         assert!((sl.speed_of_sound - 340.3).abs() < 0.5);
+        // US Standard Atmosphere 1976 checkpoints
+        let p11 = a.sample(11_000.0).pressure;
+        assert!((p11 / 22_632.0 - 1.0).abs() < 0.01, "{p11}");
+        let r50 = a.sample(50_000.0).density;
+        assert!((r50 / 1.027e-3 - 1.0).abs() < 0.05, "{r50}");
+        // ISS altitude: order 1e-12 .. 1e-11 kg/m³
+        let iss = a.sample(420_000.0).density;
+        assert!(iss > 5e-13 && iss < 5e-11, "{iss}");
     }
 
     #[test]

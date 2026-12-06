@@ -307,7 +307,8 @@ impl Vessel {
             .fold(f64::INFINITY, f64::min);
         let height = com.y - bottom;
         let up_fixed = DVec3::new(lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin());
-        let r = sys.body(body).radius + height;
+        let ground = sys.body(body).surface_height(up_fixed);
+        let r = sys.body(body).radius + ground + height;
         self.landed = Some(LandedState {
             body,
             body_fixed_position: up_fixed * r,
@@ -383,7 +384,7 @@ impl Vessel {
         let mut report = StepReport::default();
         let frame_body = sys.body(self.frame);
         let alt = self.body.position.length() - frame_body.radius;
-        let atmo = frame_body.atmosphere.map(|a| a.sample(alt)).unwrap_or_default();
+        let atmo = frame_body.atmosphere.as_ref().map(|a| a.sample(alt)).unwrap_or_default();
 
         let q = self.body.orientation;
         let (thrust_local, thrust_torque_local) = self.thrust(atmo.pressure);
@@ -501,12 +502,18 @@ impl Vessel {
 
     fn check_ground(&mut self, sys: &StarSystem, t: UniversalTime, report: &mut StepReport) {
         let body = sys.body(self.frame);
+        // quick reject well above the highest terrain
+        let reach = self.parts.iter().map(|p| (p.position - self.body.props.com).length() + p.length).fold(0.0, f64::max);
+        if self.body.position.length() - reach > body.radius + body.max_surface_height() {
+            return;
+        }
+        let ground = body.radius + sys.surface_height_at(self.frame, self.body.position, t);
         let lowest = self
             .parts
             .iter()
             .map(|p| {
                 let bottom = p.position - DVec3::Y * (p.length * 0.5);
-                self.body.point_to_world(bottom).length() - body.radius
+                self.body.point_to_world(bottom).length() - ground
             })
             .fold(f64::INFINITY, f64::min);
         let ground_vel = sys.surface_velocity(self.frame, self.body.position);
@@ -514,7 +521,7 @@ impl Vessel {
         let descending = rel.dot(self.body.position) < 0.0;
         if lowest < 0.0 && descending {
             const SAFE_SPEED: f64 = 8.0;
-            if rel.length() > SAFE_SPEED {
+            if rel.length() > SAFE_SPEED || body.crush_altitude.is_some() {
                 report.crashed = true;
             } else {
                 // settle onto the surface

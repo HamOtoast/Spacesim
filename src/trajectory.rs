@@ -145,7 +145,7 @@ impl Deriv<'_> {
         let state = OrbitalState { frame: self.frame, position: pos, velocity: vel };
         let (force, mdot) = self.thrust.evaluate(ut, &state, mass);
         acc += force / mass;
-        if let (Some(profile), Some(atmo)) = (self.aero, self.sys.body(self.frame).atmosphere) {
+        if let (Some(profile), Some(atmo)) = (self.aero, self.sys.body(self.frame).atmosphere.as_ref()) {
             let alt = pos.length() - self.sys.body(self.frame).radius;
             if alt < atmo.top_altitude {
                 let sample = atmo.sample(alt);
@@ -264,11 +264,7 @@ impl Propagator {
 
     fn below_surface(&self, sys: &StarSystem, s: &OrbitalState, t: UniversalTime) -> Option<BodyId> {
         let positions = sys.positions_relative_to(s.frame, t);
-        sys.bodies
-            .iter()
-            .enumerate()
-            .find(|(i, b)| (s.position - positions[*i]).length() < b.radius)
-            .map(|(i, _)| BodyId(i))
+        (0..sys.bodies.len()).map(BodyId).find(|&b| sys.is_below_surface(b, s.position - positions[b.0], t))
     }
 
     fn refine_impact(
@@ -288,7 +284,7 @@ impl Propagator {
             let (s, m, _, _, _) = self.integrate_segment(sys, s0, m0, t0, mid, thrust, aero, 0.0)?;
             let tm = t0.add_seconds(mid);
             let positions = sys.positions_relative_to(s.frame, tm);
-            let inside = (s.position - positions[body.0]).length() < sys.body(body).radius;
+            let inside = sys.is_below_surface(body, s.position - positions[body.0], tm);
             if inside {
                 hi = mid;
                 best = (s, m, tm);
@@ -341,14 +337,15 @@ impl Propagator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::orbit::propagate_kepler;
+    use crate::orbit::{propagate_kepler, OrbitalElements};
     use crate::presets;
 
     #[test]
     fn matches_kepler_when_perturbations_are_small() {
         // Low Earth orbit for one hour: third-body perturbations from Moon/Sun
         // over this span are ~metres, so N-body ≈ Kepler.
-        let sys = presets::sol_system();
+        let mut sys = presets::sol_system();
+        sys.disable_j2 = true; // oblateness is a ~km effect per orbit
         let earth = sys.find("Earth").unwrap();
         let mu = sys.body(earth).mu;
         let r0 = DVec3::new(7.0e6, 0.0, 0.0);
@@ -359,6 +356,29 @@ mod tests {
         assert_eq!(res.state.frame, earth);
         let err = (res.state.position - rk).length();
         assert!(err < 50.0, "err {err} m");
+    }
+
+    #[test]
+    fn j2_nodal_regression_matches_theory() {
+        // ISS-like orbit: the node regresses ≈ 5°/day because of Earth's bulge.
+        let sys = presets::sol_system();
+        let earth = sys.find("Earth").unwrap();
+        let b = sys.body(earth);
+        let eq = b.rotation.equator_frame();
+        let a = b.j2_radius + 420_000.0;
+        let inc = 51.6f64.to_radians();
+        let el = OrbitalElements { semi_major_axis: a, eccentricity: 0.0, inclination: inc, longitude_of_ascending_node: 0.0, argument_of_periapsis: 0.0, true_anomaly: 0.0 };
+        let (r, v) = el.to_state(b.mu);
+        let s = OrbitalState { frame: earth, position: eq.rotate(r), velocity: eq.rotate(v) };
+        let day = 86_400.0;
+        let res = Propagator::default().propagate(&sys, s, 1000.0, UniversalTime::EPOCH, day, &mut NoThrust, None).unwrap();
+        let inv = eq.conjugate();
+        let h = inv.rotate(res.state.position).cross(inv.rotate(res.state.velocity));
+        let node = DVec3::Z.cross(h);
+        let measured = node.y.atan2(node.x).to_degrees();
+        let n = (b.mu / (a * a * a)).sqrt();
+        let theory = (-1.5 * n * b.j2 * (b.j2_radius / a).powi(2) * inc.cos() * day).to_degrees();
+        assert!((measured - theory).abs() < 0.05 * theory.abs(), "measured {measured}°/day, theory {theory}°/day");
     }
 
     #[test]

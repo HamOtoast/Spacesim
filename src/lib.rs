@@ -31,6 +31,7 @@ pub mod relativity;
 pub mod rigidbody;
 pub mod structure;
 pub mod system;
+pub mod terrain;
 pub mod time;
 pub mod trajectory;
 pub mod universe;
