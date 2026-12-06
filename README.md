@@ -8,6 +8,33 @@ cargo test --release                       # 33 unit + 5 end-to-end scenario tes
 cargo run --release --example launch       # launch → orbit, with a burn under time warp
 ```
 
+## Cockpit viewer
+
+```bash
+cargo run --release -p viewer
+```
+
+![day](docs/cockpit-day.png)
+
+You start in a 420 km, 51.6° orbit (ISS-like) with Earth in the window.
+
+| Key | Action |
+|---|---|
+| W/S, A/D, Q/E | pitch, yaw, roll (reaction wheels) |
+| T | SAS on/off |
+| G | SAS mode: **HORIZON** (keeps the view of Earth steady through the orbit) / **STABILITY** (holds attitude against the stars) |
+| `,` / `.` | time warp down / up (×1 … ×100 000; full physics up to ×4, on rails beyond that) |
+| Right-drag, wheel, C | look around, zoom, re-centre |
+| F2, H, Esc | hide cockpit, hide help, quit |
+
+The viewer only reads physics state. Positions are made camera-relative in `f64` before anything
+becomes `f32`. Planets are drawn in *scaled space*: their direction and apparent size are exact,
+while their depth is compressed with a log curve so a 1 m cockpit and a planet 150 million km away
+share one depth buffer. Textures are procedural. Night-side city lights add detail in the shader,
+so they stay sharp at any distance.
+
+![night](docs/cockpit-night.png)
+
 ## KSP problems and how this core fixes them
 
 | KSP problem | Root cause | Fix here | Where |
