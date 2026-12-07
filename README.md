@@ -151,11 +151,14 @@ light-marches toward the sun, using a dual-lobe phase function, multiple-scatter
 latitude-dependent winds. Detail fades with pixel size, so clouds stay smooth from high orbit and
 billowy up close. Cloud types include cumulus fields, stratocumulus decks, towering cumulus,
 cumulonimbus with anvils, frontal bands and cirrus. Like Blackrack's mod, clouds are rendered in their
-own pass at reduced resolution and built up over frames: each frame shifts the rays by a sub-pixel
-offset and jitters the march differently, and the result is blended with the previous frames,
-reprojected for camera motion. This removes the grain of a single 64-step march. Set `VIEWER_CLOUDS=0`
-to turn clouds off, or for example `1.5` for more cloud. `VIEWER_CLOUD_RES` sets the cloud
-resolution as a fraction of the screen (default `0.5`; `1` is sharper and slower).
+own pass and temporally upscaled: each frame marches one pixel of every 2 × 2 block (a different one
+each frame, with a different march jitter), and a full-resolution resolve blends it into the history,
+reprojected for camera motion and clamped to the spread of the fresh samples nearby so moving clouds
+do not ghost. After four frames every pixel has its own full-resolution sample, so edges stay crisp,
+and the grain of a single 64-step march averages away. Upsampling and history never mix pixels on
+opposite sides of the horizon, which keeps the limb clean. Set `VIEWER_CLOUDS=0`
+to turn clouds off, or for example `1.5` for more cloud. `VIEWER_CLOUD_RES` sets the fraction
+of pixels marched per frame along each axis (default `0.5`: one in four; `1` marches every pixel).
 
 ## KSP problems and how this core fixes them
 
