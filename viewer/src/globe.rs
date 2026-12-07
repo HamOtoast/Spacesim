@@ -464,6 +464,9 @@ void main() {
         vec3 ro = atm_cam.xyz;
         vec3 rd = normalize(v_world);
         float dk = length(v_world) * 0.001;
+        // the last few km before the horizon are drawn by the sky pass, which
+        // follows the true sphere (the mesh's flat edges fall short of it)
+        if (length(cross(ro, rd)) > atm_a.x - 6.0) discard;
         vec3 p = ro + rd * dk;
         vec3 sunc = sun_trans(p) * 1.25;
         if (atm_oz.w > 0.5) sunc *= cloud_shadow(p, dk * atm_cl.y);
