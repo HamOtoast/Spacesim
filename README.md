@@ -39,8 +39,9 @@ orbits the ship.
 | | |
 |---|---|
 | ![map](docs/map.jpg) Map view: the orange line is the ship's predicted **N-body** trajectory, computed in a background thread | ![system](docs/system.jpg) The inner solar system at J2000 |
-| ![mars](docs/mars.jpg) Mars from 195 km: MOLA elevation with the thin CO₂ atmosphere | ![moon](docs/moon_landed.jpg) Landed on LOLA terrain |
-| ![saturn](docs/saturn.jpg) Saturn's rings, with the planet's shadow | ![jupiter](docs/jupiter.jpg) Jupiter and the Galilean moons |
+| ![earth](docs/earth_500m.jpg) Madagascar from 400 km with the 500 m Earth dataset | ![moon](docs/moon_landed.jpg) Landed on LOLA terrain |
+| ![mars](docs/mars.jpg) Mars from 195 km: MOLA elevation with the thin CO₂ atmosphere | ![jupiter](docs/jupiter.jpg) Jupiter and the Galilean moons |
+| ![saturn](docs/saturn.jpg) Saturn's rings, with the planet's shadow | |
 
 ### Real-world data
 

@@ -18,7 +18,7 @@ use macroquad::miniquad::*;
 use macroquad::prelude::{get_internal_gl, Mat4, Texture2D, Vec4};
 use space_physics::math::{DQuat, DVec3};
 use space_physics::system::{BodyId, CelestialBody};
-use space_physics::terrain::{color_tile_path, Terrain};
+use space_physics::terrain::{color_tile_path, Terrain, TILE};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::path::{Path, PathBuf};
@@ -64,7 +64,7 @@ fn dir(lat: f64, lon: f64) -> DVec3 {
 
 enum Job {
     Mesh { body: BodyId, key: Key, terrain: Option<Arc<Terrain>>, radius: f64 },
-    Image { body: BodyId, key: Key, path: PathBuf },
+    Image { body: BodyId, key: Key, root: PathBuf },
 }
 
 enum Done {
@@ -89,6 +89,63 @@ impl Job {
     }
 }
 
+/// Decoded imagery tiles, shared by the workers so that a tile's neighbours
+/// (needed for its border) are decoded once.
+type TileCache = Mutex<(HashMap<PathBuf, Option<Arc<Vec<u8>>>>, Vec<PathBuf>)>;
+const TILE_CACHE: usize = 96;
+const BORDERED: usize = TILE + 2;
+
+fn decoded(cache: &TileCache, path: PathBuf) -> Option<Arc<Vec<u8>>> {
+    if let Some(v) = cache.lock().unwrap().0.get(&path) {
+        return v.clone();
+    }
+    let img = std::fs::read(&path).ok().and_then(|b| image::load_from_memory(&b).ok()).map(|i| i.to_rgb8());
+    let v = img.filter(|i| i.width() as usize == TILE && i.height() as usize == TILE).map(|i| Arc::new(i.into_raw()));
+    let mut c = cache.lock().unwrap();
+    if c.0.insert(path.clone(), v.clone()).is_none() {
+        c.1.push(path);
+    }
+    while c.1.len() > TILE_CACHE {
+        let old = c.1.remove(0);
+        c.0.remove(&old);
+    }
+    v
+}
+
+/// Tile `key` with a one-pixel border copied from its neighbours (its own edge
+/// where there is none), so filtering is continuous across tiles.
+fn bordered_tile(cache: &TileCache, root: &Path, key: Key) -> Option<Vec<u8>> {
+    let (l, x, y) = key;
+    let (nx, ny) = (2i64 << l, 1i64 << l);
+    let own = decoded(cache, color_tile_path(root, l, x, y))?;
+    let mut nb: [[Option<Arc<Vec<u8>>>; 3]; 3] = Default::default();
+    for (dy, row) in nb.iter_mut().enumerate() {
+        for (dx, slot) in row.iter_mut().enumerate() {
+            let ty = y as i64 + dy as i64 - 1;
+            if (dx, dy) == (1, 1) {
+                *slot = Some(own.clone());
+            } else if (0..ny).contains(&ty) {
+                let tx = (x as i64 + dx as i64 - 1).rem_euclid(nx);
+                *slot = decoded(cache, color_tile_path(root, l, tx as u32, ty as u32));
+            }
+        }
+    }
+    let t = TILE as i64;
+    let mut out = vec![0u8; BORDERED * BORDERED * 3];
+    for oy in 0..BORDERED as i64 {
+        for ox in 0..BORDERED as i64 {
+            let (px, py) = (ox - 1, oy - 1);
+            let (gx, gy) = (px.div_euclid(t) + 1, py.div_euclid(t) + 1);
+            let src = match &nb[gy as usize][gx as usize] {
+                Some(img) => &img[((py.rem_euclid(t) * t + px.rem_euclid(t)) * 3) as usize..][..3],
+                None => &own[((py.clamp(0, t - 1) * t + px.clamp(0, t - 1)) * 3) as usize..][..3],
+            };
+            out[((oy * BORDERED as i64 + ox) * 3) as usize..][..3].copy_from_slice(src);
+        }
+    }
+    Some(out)
+}
+
 struct Pool {
     queue: Arc<(Mutex<Vec<Job>>, Condvar)>,
     /// Jobs a worker has taken whose result the main thread hasn't processed yet.
@@ -101,8 +158,9 @@ impl Pool {
         let queue: Arc<(Mutex<Vec<Job>>, Condvar)> = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
         let (tx, rx) = channel();
         let busy: Arc<Mutex<HashSet<JobKey>>> = Arc::new(Mutex::new(HashSet::new()));
+        let cache: Arc<TileCache> = Arc::default();
         for _ in 0..threads {
-            let (q, tx, busy): (_, Sender<Done>, _) = (queue.clone(), tx.clone(), busy.clone());
+            let (q, tx, busy, cache): (_, Sender<Done>, _, _) = (queue.clone(), tx.clone(), busy.clone(), cache.clone());
             std::thread::spawn(move || {
                 loop {
                     let job = {
@@ -118,11 +176,8 @@ impl Pool {
                     };
                     let done = match job {
                         Job::Mesh { body, key, terrain, radius } => Done::Mesh { body, key, data: build_mesh(key, terrain.as_deref(), radius) },
-                        Job::Image { body, key, path } => {
-                            let rgb = std::fs::read(&path).ok().and_then(|b| image::load_from_memory(&b).ok()).map(|i| {
-                                let i = i.to_rgb8();
-                                (i.width(), i.height(), i.into_raw())
-                            });
+                        Job::Image { body, key, root } => {
+                            let rgb = bordered_tile(&cache, &root, key).map(|px| (BORDERED as u32, BORDERED as u32, px));
                             Done::Image { body, key, rgb }
                         }
                     };
@@ -755,7 +810,7 @@ impl Globes {
                             None => {
                                 let jk = (id.0, true, tk);
                                 if !pool.is_busy(&jk) && !image_jobs.iter().any(|j| j.key() == jk) {
-                                    image_jobs.push(Job::Image { body: id, key: tk, path: color_tile_path(root, tk.0, tk.1, tk.2) });
+                                    image_jobs.push(Job::Image { body: id, key: tk, root: root.clone() });
                                 }
                             }
                         }
@@ -769,7 +824,9 @@ impl Globes {
                             let sh = k.0 - tk.0;
                             let n = (1u32 << sh) as f32;
                             let (fx, fy) = ((k.1 - (tk.1 << sh)) as f32, (k.2 - (tk.2 << sh)) as f32);
-                            (t, [fx / n, fy / n, 1.0 / n, 1.0 / n])
+                            // skip the one-pixel border
+                            let (b, c) = (1.0 / BORDERED as f32, TILE as f32 / BORDERED as f32);
+                            (t, [b + c * fx / n, b + c * fy / n, c / n, c / n])
                         }
                         None => match base {
                             Some(t) => (*t, single_uv(*k)),
