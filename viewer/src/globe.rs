@@ -751,7 +751,7 @@ impl Globes {
         };
         let (atm, atm_images) = match atmo {
             Some(f) => (f.u, f.images),
-            None => (crate::atmo::AtmoU::zeroed(), [self.black; 3]),
+            None => (crate::atmo::AtmoU::zeroed(), [self.black; 4]),
         };
         let p = g.params;
         let flags = [
@@ -830,7 +830,7 @@ impl Globes {
                 flags,
                 atm,
             };
-            ctx.apply_bindings(&Bindings { vertex_buffers: vec![patch.vb], index_buffer: self.ib, images: vec![tex, night, detail, atm_images[0], atm_images[1], atm_images[2]] });
+            ctx.apply_bindings(&Bindings { vertex_buffers: vec![patch.vb], index_buffer: self.ib, images: vec![tex, night, detail, atm_images[0], atm_images[1], atm_images[2], atm_images[3]] });
             ctx.apply_uniforms(UniformsSource::table(&u));
             ctx.draw(0, (N * N * 6 + 4 * N * 6) as i32, 1);
         }

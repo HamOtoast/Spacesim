@@ -370,7 +370,7 @@ pub struct AtmoU {
     pub sun: [f32; 4],  // direction to the sun, w: sun visibility
     pub body: Mat4,     // world → body-fixed
     pub cl: [f32; 4],   // x: time [s], y: radians per pixel, z: sun angular radius, w: unused
-    pub mode: [f32; 4], // x: 1 = leave rays that hit the ground to the globe
+    pub mode: [f32; 4], // x: 1 = leave rays that hit the ground to the globe, y: 1 = clouds from `ctex`, zw: 1 / screen size
 }
 
 pub fn uniform_descs() -> Vec<UniformDesc> {
@@ -390,13 +390,13 @@ pub fn uniform_descs() -> Vec<UniformDesc> {
 }
 
 /// Texture samplers `GLSL` needs (bind in this order after a shader's own).
-pub const IMAGES: [&str; 3] = ["tlut", "weather", "cnoise"];
+pub const IMAGES: [&str; 4] = ["tlut", "weather", "cnoise", "ctex"];
 
 /// One body's atmosphere, ready to draw this frame.
 #[derive(Clone, Copy)]
 pub struct AtmoFrame {
     pub u: AtmoU,
-    pub images: [TextureId; 3],
+    pub images: [TextureId; 4],
     pub params: AtmoParams,
 }
 
@@ -404,6 +404,7 @@ pub const GLSL: &str = r#"
 uniform sampler2D tlut;
 uniform sampler2D weather;
 uniform sampler2D cnoise;
+uniform sampler2D ctex;
 uniform vec4 atm_a;
 uniform vec4 atm_ray;
 uniform vec4 atm_mie;
@@ -684,6 +685,37 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     return vec4(col * d, d);
 }
 
+// where a ray crosses the cloud shell before distance tb: (enter, leave)
+vec2 cloud_span(vec3 ro, vec3 rd, float tb) {
+    float rc = length(ro);
+    vec2 outer = sphere_hit(ro, rd, atm_a.x + CL_TOP);
+    vec2 inner = sphere_hit(ro, rd, atm_a.x + CL_BOT);
+    float c0 = max(outer.x, 0.0);
+    float c1 = min(outer.y, tb);
+    if (rc < atm_a.x + CL_BOT) c0 = max(c0, inner.y);
+    else if (inner.x > 0.0 && inner.x < 1e8) c1 = min(c1, inner.x);
+    return vec2(c0, c1);
+}
+
+// all clouds along a ray up to tb: rgb luminance, a transmittance; tc: their mean depth
+vec4 cloud_layer(vec3 ro, vec3 rd, float tb, float jitter, out float tc) {
+    vec4 cl = vec4(0.0, 0.0, 0.0, 1.0);
+    tc = tb;
+    float rc = length(ro);
+    vec2 cs = cloud_span(ro, rd, tb);
+    if (cs.y > cs.x) cl = march_clouds(ro, rd, cs.x, cs.y, jitter, tc);
+    // cirrus: behind the cumulus from below, in front of it from above
+    vec2 ci = sphere_hit(ro, rd, atm_a.x + CI_ALT);
+    float tci = rc < atm_a.x + CI_ALT ? ci.y : ci.x;
+    if (tci > 0.0 && tci < tb) {
+        vec4 c = cirrus(ro, rd, tci);
+        if (rc < atm_a.x + CI_ALT) cl = vec4(cl.rgb + cl.a * c.rgb, cl.a * (1.0 - c.a));
+        else cl = vec4(c.rgb + (1.0 - c.a) * cl.rgb, cl.a * (1.0 - c.a));
+        if (cl.a > 0.98) tc = tci;
+    }
+    return cl;
+}
+
 // everything between the camera and distance tmax along rd: luminance and transmittance
 void render_ray(vec3 ro, vec3 rd, float tmax, float jitter, out vec3 L, out vec3 T) {
     L = vec3(0.0);
@@ -696,23 +728,18 @@ void render_ray(vec3 ro, vec3 rd, float tmax, float jitter, out vec3 L, out vec3
     vec4 cl = vec4(0.0, 0.0, 0.0, 1.0);
     float split = tb;
     if (atm_oz.w > 0.5) {
-        float rc = length(ro);
-        vec2 outer = sphere_hit(ro, rd, atm_a.x + CL_TOP);
-        vec2 inner = sphere_hit(ro, rd, atm_a.x + CL_BOT);
-        float c0 = max(outer.x, 0.0);
-        float c1 = min(outer.y, tb);
-        if (rc < atm_a.x + CL_BOT) c0 = max(c0, inner.y);
-        else if (inner.x > 0.0 && inner.x < 1e8) c1 = min(c1, inner.x);
         float tc = tb;
-        if (c1 > c0) cl = march_clouds(ro, rd, c0, c1, jitter, tc);
-        // cirrus: behind the cumulus from below, in front of it from above
-        vec2 ci = sphere_hit(ro, rd, atm_a.x + CI_ALT);
-        float tci = rc < atm_a.x + CI_ALT ? ci.y : ci.x;
-        if (tci > 0.0 && tci < tb) {
-            vec4 c = cirrus(ro, rd, tci);
-            if (rc < atm_a.x + CI_ALT) cl = vec4(cl.rgb + cl.a * c.rgb, cl.a * (1.0 - c.a));
-            else cl = vec4(c.rgb + (1.0 - c.a) * cl.rgb, cl.a * (1.0 - c.a));
-            if (cl.a > 0.98) tc = tci;
+        if (atm_mode.y > 0.5) {
+            // accumulated by the cloud pass; only if the shell starts before what we hit
+            vec2 cs = cloud_span(ro, rd, tb);
+            vec2 ci = sphere_hit(ro, rd, atm_a.x + CI_ALT);
+            float first = min(cs.y > cs.x ? cs.x : 1e9, ci.y > 0.0 ? max(ci.x, 0.0) : 1e9);
+            if (first < tb) {
+                cl = texture2D(ctex, gl_FragCoord.xy * atm_mode.zw);
+                tc = first;
+            }
+        } else {
+            cl = cloud_layer(ro, rd, tb, jitter, tc);
         }
         if (cl.a < 0.995) split = clamp(tc, ta, tb);
     }
@@ -782,6 +809,79 @@ void main() {
     gl_FragColor = vec4(col, tr);
 }"#;
 
+// Cloud pass: low resolution, jittered, blended with the reprojected history.
+const FS_CLOUDS: &str = r#"
+uniform vec4 view_f;   // forward, w: tan(fovy / 2)
+uniform vec4 view_r;   // right, w: aspect
+uniform vec4 view_u;   // up
+uniform vec4 pview_f;  // previous frame's camera, same layout
+uniform vec4 pview_r;
+uniform vec4 pview_u;
+uniform vec4 pcam;     // previous camera position [km], w: 1 = history valid
+uniform vec4 jit;      // xy: sub-pixel offset [ndc], z: march jitter offset, w: blend weight of this frame
+varying highp vec2 v_ndc;
+void main() {
+    vec2 ndc = v_ndc + jit.xy;
+    vec3 rd = normalize(view_f.xyz + view_r.xyz * ndc.x * view_f.w * view_r.w + view_u.xyz * ndc.y * view_f.w);
+    vec3 ro = atm_cam.xyz;
+    vec2 g = sphere_hit(ro, rd, atm_a.x);
+    float tb = (g.y > 0.0 && g.x < 1e8) ? max(g.x, 0.0) : 1e9;
+    vec2 top = sphere_hit(ro, rd, atm_a.y);
+    vec4 cur = vec4(0.0, 0.0, 0.0, 1.0);
+    float tc = -1.0;
+    if (top.y > 0.0) {
+        cur = cloud_layer(ro, rd, min(tb, top.y), fract(ign(gl_FragCoord.xy) + jit.z), tc);
+    }
+    // where this pixel's clouds were on screen last frame
+    vec4 outc = cur;
+    if (pcam.w > 0.5) {
+        vec2 cs = cloud_span(ro, rd, tb);
+        float d = cur.a < 0.99 ? tc : (cs.y > cs.x ? 0.5 * (cs.x + cs.y) : 1e4);
+        vec3 q = ro + rd * d - pcam.xyz;
+        float z = dot(q, pview_f.xyz);
+        if (z > 0.0) {
+            vec2 puv = vec2(dot(q, pview_r.xyz) / (z * pview_f.w * pview_r.w), dot(q, pview_u.xyz) / (z * pview_f.w)) * 0.5 + 0.5;
+            if (puv.x > 0.0 && puv.x < 1.0 && puv.y > 0.0 && puv.y < 1.0) {
+                vec4 h = texture2D(ctex, puv);
+                outc = mix(h, cur, jit.w);
+            }
+        }
+    }
+    gl_FragColor = outc;
+}"#;
+
+#[repr(C)]
+struct CloudU {
+    rect: [f32; 4],
+    atmo: AtmoU,
+    view_f: [f32; 4],
+    view_r: [f32; 4],
+    view_u: [f32; 4],
+    pview_f: [f32; 4],
+    pview_r: [f32; 4],
+    pview_u: [f32; 4],
+    pcam: [f32; 4],
+    jit: [f32; 4],
+}
+
+/// What the previous cloud frame was rendered from.
+#[derive(Clone, Copy)]
+struct CloudHistory {
+    body: usize,
+    cam: [f32; 3],
+    f: [f32; 4],
+    r: [f32; 4],
+    u: [f32; 4],
+    time: f32,
+}
+
+/// Low-resolution ping-pong targets that accumulate the clouds over frames.
+struct CloudTargets {
+    size: (u32, u32),
+    tex: [TextureId; 2],
+    pass: [RenderPass; 2],
+}
+
 #[repr(C)]
 struct SkyU {
     rect: [f32; 4],
@@ -798,6 +898,13 @@ pub struct Atmospheres {
     weather: TextureId,
     cnoise: TextureId,
     luts: HashMap<usize, (AtmoParams, TextureId)>,
+    cloud_pipeline: Pipeline,
+    targets: Option<CloudTargets>,
+    current: usize,
+    history: Option<CloudHistory>,
+    frame: u32,
+    black: TextureId,
+    scale: f32,
 }
 
 pub fn fs_header() -> String {
@@ -859,7 +966,29 @@ impl Atmospheres {
         }
         let cnoise = tex(ctx, &noise, 512, 512, TextureWrap::Clamp);
         let weather = tex(ctx, &weather, WEATHER_W, WEATHER_H, TextureWrap::Repeat);
-        Self { pipeline, vb, ib, weather, cnoise, luts: HashMap::new() }
+        let cshader = ctx
+            .new_shader(
+                ShaderSource::Glsl { vertex: VS, fragment: &format!("{}{FS_CLOUDS}", fs_header()) },
+                ShaderMeta {
+                    images: IMAGES.iter().map(|s| s.to_string()).collect(),
+                    uniforms: UniformBlockLayout {
+                        uniforms: std::iter::once(UniformDesc::new("rect", UniformType::Float4))
+                            .chain(uniform_descs())
+                            .chain(["view_f", "view_r", "view_u", "pview_f", "pview_r", "pview_u", "pcam", "jit"].map(|n| UniformDesc::new(n, UniformType::Float4)))
+                            .collect(),
+                    },
+                },
+            )
+            .unwrap_or_else(|e| panic!("cloud shader: {e:?}"));
+        let cloud_pipeline = ctx.new_pipeline(
+            &[BufferLayout::default()],
+            &[VertexAttribute::new("in_pos", VertexFormat::Float2)],
+            cshader,
+            PipelineParams { depth_test: Comparison::Always, depth_write: false, ..Default::default() },
+        );
+        let black = tex(ctx, &[0, 0, 0, 255], 1, 1, TextureWrap::Clamp);
+        let scale = std::env::var("VIEWER_CLOUD_RES").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5f32).clamp(0.1, 1.0);
+        Self { pipeline, vb, ib, weather, cnoise, luts: HashMap::new(), cloud_pipeline, targets: None, current: 0, history: None, frame: 0, black, scale }
     }
 
     /// This frame's atmosphere of body `id`. `cam_rel` = camera − body centre [m],
@@ -907,7 +1036,103 @@ impl Atmospheres {
             cl: [(time.rem_euclid(864_000.0)) as f32, 2.0 * (view.fovy * 0.5).tan() / window::screen_size().1, sun_ang_radius as f32, 0.0],
             mode: [0.0; 4],
         };
-        Some(AtmoFrame { u, images: [lut, self.weather, self.cnoise], params: p })
+        Some(AtmoFrame { u, images: [lut, self.weather, self.cnoise, self.black], params: p })
+    }
+
+    /// Render this frame's clouds of the body the camera is at into a low-resolution
+    /// buffer, blended with the previous frames (reprojected), and point `f` at it.
+    /// Each frame shifts the rays by a sub-pixel offset and the march by a different
+    /// jitter, so the history converges to a smooth, many-sample result.
+    pub fn clouds(&mut self, id: BodyId, f: &mut AtmoFrame, view: &View) {
+        if f.u.oz[3] < 0.5 {
+            self.history = None;
+            return;
+        }
+        let ctx = unsafe { get_internal_gl() }.quad_context;
+        let (sw, sh) = window::screen_size();
+        let size = (((sw * self.scale) as u32).max(16), ((sh * self.scale) as u32).max(16));
+        if self.targets.as_ref().map(|t| t.size) != Some(size) {
+            if let Some(t) = self.targets.take() {
+                for i in 0..2 {
+                    ctx.delete_render_pass(t.pass[i]);
+                    ctx.delete_texture(t.tex[i]);
+                }
+            }
+            let mk = |ctx: &mut dyn RenderingBackend| {
+                let t = ctx.new_render_texture(TextureParams {
+                    width: size.0,
+                    height: size.1,
+                    format: TextureFormat::RGBA16F,
+                    wrap: TextureWrap::Clamp,
+                    min_filter: FilterMode::Linear,
+                    mag_filter: FilterMode::Linear,
+                    ..Default::default()
+                });
+                (t, ctx.new_render_pass(t, None))
+            };
+            let (a, b) = (mk(ctx), mk(ctx));
+            self.targets = Some(CloudTargets { size, tex: [a.0, b.0], pass: [a.1, b.1] });
+            self.history = None;
+        }
+        let t = self.targets.as_ref().unwrap();
+        let tan = (view.fovy * 0.5).tan();
+        let aspect = sw / sh;
+        let v4 = |d: DVec3, w: f32| [d.x as f32, d.y as f32, d.z as f32, w];
+        let (vf, vr, vu) = (v4(view.forward, tan), v4(view.right, aspect), v4(view.up, 0.0));
+        let cam = [f.u.cam[0], f.u.cam[1], f.u.cam[2]];
+        let time = f.u.cl[0];
+        // history is usable if it is the same body, the camera did not jump and time did not race ahead
+        let mut weight = 1.0f32;
+        let mut pcam = [0.0f32; 4];
+        let (mut pf, mut pr, mut pu) = (vf, vr, vu);
+        if let Some(h) = self.history {
+            let jump = ((h.cam[0] - cam[0]).powi(2) + (h.cam[1] - cam[1]).powi(2) + (h.cam[2] - cam[2]).powi(2)).sqrt();
+            let dt = (time - h.time).abs();
+            if h.body == id.0 && jump < 30.0 && dt < 600.0 {
+                weight = if dt > 20.0 { 0.5 } else if dt > 2.0 { 0.25 } else { 0.1 };
+                pcam = [h.cam[0], h.cam[1], h.cam[2], 1.0];
+                (pf, pr, pu) = (h.f, h.r, h.u);
+            }
+        }
+        // 8-sample Halton (2, 3) sub-pixel pattern, in ndc units of the low-res target
+        let halton = |mut i: u32, b: u32| {
+            let (mut r, mut fr) = (0.0f32, 1.0f32);
+            while i > 0 {
+                fr /= b as f32;
+                r += fr * (i % b) as f32;
+                i /= b;
+            }
+            r
+        };
+        self.frame = self.frame.wrapping_add(1);
+        let k = self.frame % 8 + 1;
+        let jit = [
+            (halton(k, 2) - 0.5) * 2.0 / size.0 as f32,
+            (halton(k, 3) - 0.5) * 2.0 / size.1 as f32,
+            (self.frame % 64) as f32 * 0.618_034,
+            weight,
+        ];
+        let src = self.current;
+        let dst = 1 - src;
+        let mut au = f.u;
+        au.mode = [0.0; 4];
+        let u = CloudU { rect: [-1.0, -1.0, 1.0, 1.0], atmo: au, view_f: vf, view_r: vr, view_u: vu, pview_f: pf, pview_r: pr, pview_u: pu, pcam, jit };
+        ctx.begin_pass(Some(t.pass[dst]), PassAction::Nothing);
+        ctx.apply_pipeline(&self.cloud_pipeline);
+        ctx.apply_bindings(&Bindings {
+            vertex_buffers: vec![self.vb],
+            index_buffer: self.ib,
+            images: vec![f.images[0], f.images[1], f.images[2], t.tex[src]],
+        });
+        ctx.apply_uniforms(UniformsSource::table(&u));
+        ctx.draw(0, 6, 1);
+        ctx.end_render_pass();
+        self.current = dst;
+        self.history = Some(CloudHistory { body: id.0, cam, f: vf, r: vr, u: vu, time });
+        f.images[3] = t.tex[dst];
+        f.u.mode[1] = 1.0;
+        f.u.mode[2] = 1.0 / sw;
+        f.u.mode[3] = 1.0 / sh;
     }
 
     /// Draw the sky / atmosphere over what is on screen: rgb + dst × transmittance.

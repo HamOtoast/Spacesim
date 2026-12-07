@@ -12,7 +12,7 @@
 //!   [VIEWER_NO_HELP=1] [VIEWER_THROTTLE=0..1] [VIEWER_STEP=1] [VIEWER_MENU=1]
 //!   [VIEWER_GLOBE_DEBUG=1] (prints level-of-detail statistics)
 //!   [VIEWER_INC=deg] [VIEWER_NU_OFFSET=deg] (orbit inclination / move along the orbit)
-//!   [VIEWER_CLOUDS=x] (cloud coverage multiplier; 0 = no clouds)
+//!   [VIEWER_CLOUDS=x] (cloud coverage multiplier; 0 = no clouds) [VIEWER_CLOUD_RES=0.1..1]
 
 mod assets;
 mod atmo;
@@ -689,7 +689,10 @@ async fn main() {
             let vis = if eclipse { 0.15 } else { 1.0 };
             let rot = b.rotation.orientation(t);
             let sun_ang = sys.body(StarSystem::ROOT).radius / (pos[0] - pos[gid.0]).length();
-            let af = if app.map_mode { None } else { atmos.frame(gid, b, -rel, rot, sun, vis, sun_ang, t.as_f64(), &view) };
+            let mut af = if app.map_mode { None } else { atmos.frame(gid, b, -rel, rot, sun, vis, sun_ang, t.as_f64(), &view) };
+            if let Some(f) = af.as_mut() {
+                atmos.clouds(gid, f, &view);
+            }
             if let Some(f) = &af {
                 // sky first (rays that hit the ground are the globe's), then the ground through the air
                 atmos.draw(f, &view, true, None);

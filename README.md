@@ -139,7 +139,13 @@ cumulonimbus inside a 1.4–10 km shell, with a cirrus sheet above. Each pixel r
 light-marches toward the sun, using a dual-lobe phase function, multiple-scattering octaves and a
 "powder" term for dark bases and bright silver edges. Clouds cast shadows on the ground and drift with
 latitude-dependent winds. Detail fades with pixel size, so clouds stay smooth from high orbit and
-billowy up close. Set `VIEWER_CLOUDS=0` to turn clouds off, or for example `1.5` for more cloud.
+billowy up close. Cloud types include cumulus fields, stratocumulus decks, towering cumulus,
+cumulonimbus with anvils, frontal bands and cirrus. Like Blackrack's mod, clouds are rendered in their
+own pass at reduced resolution and built up over frames: each frame shifts the rays by a sub-pixel
+offset and jitters the march differently, and the result is blended with the previous frames,
+reprojected for camera motion. This removes the grain of a single 64-step march. Set `VIEWER_CLOUDS=0`
+to turn clouds off, or for example `1.5` for more cloud. `VIEWER_CLOUD_RES` sets the cloud
+resolution as a fraction of the screen (default `0.5`; `1` is sharper and slower).
 
 ## KSP problems and how this core fixes them
 
