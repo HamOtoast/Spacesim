@@ -33,7 +33,9 @@ fn real_elevations() {
     let pyramid = earth_t.pyramid().is_some();
     assert!(trench <= if pyramid { -399.0 } else { -7_000.0 }, "{trench}");
     if pyramid {
-        assert!(everest > 8_000.0, "{everest}");
+        // the fast build's 3.7 km grid averages the summit down
+        let full = std::fs::read_to_string(dir.join("earth/quality.txt")).map_or(true, |q| q.trim() == "full");
+        assert!(everest > if full { 8_000.0 } else { 5_500.0 }, "{everest}");
         // lakes keep their surface level: the Dead Sea is ~430 m below sea level
         let dead_sea = h("Earth", 31.5, 35.5);
         assert!(dead_sea < -350.0, "{dead_sea}");

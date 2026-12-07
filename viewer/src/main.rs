@@ -607,7 +607,10 @@ async fn main() {
     };
     app.menu = menu::Menu::new(app.target_idx);
     let mut globes = globe::Globes::new(dir.as_deref());
-    let earth_pyramid = dir.as_ref().is_some_and(|d| d.join("earth/pyramid.txt").exists());
+    // which Earth dataset tools/earthdata built (a pyramid without a marker is a --full one)
+    let earth_quality = dir.as_ref().filter(|d| d.join("earth/pyramid.txt").exists()).map(|d| {
+        std::fs::read_to_string(d.join("earth/quality.txt")).map_or("full".to_string(), |s| s.trim().to_string())
+    });
     // Apollo 11 parking orbit: 185 km, 32.5°
     app.teleport_orbit(earth, Some(185_000.0), 32.5);
 
@@ -723,10 +726,10 @@ async fn main() {
             draw_text("assets/ missing - run: python3 tools/fetch_assets.py", 14.0, screen_height() - 30.0, 18.0, ORANGE);
         }
         if info.globe.is_some_and(|g| app.sys().body(g).name == "Earth") {
-            let note = if earth_pyramid {
-                "Imagery: Sentinel-2 cloudless - s2maps.eu by EOX (modified Copernicus Sentinel data 2016/17) | Elevation: NOAA ETOPO 2022"
-            } else {
-                "Low-res Earth: run  cargo run --release -p earthdata  for 500 m imagery"
+            let note = match earth_quality.as_deref() {
+                Some("full") => "Imagery: Sentinel-2 cloudless - s2maps.eu by EOX (modified Copernicus Sentinel data 2016/17) | Elevation: NOAA ETOPO 2022",
+                Some(_) => "Imagery: Sentinel-2 cloudless - s2maps.eu by EOX (modified Copernicus Sentinel data 2016/17) | Elevation: Terrain Tiles on AWS (Mapzen)",
+                None => "Low-res Earth: run  cargo run --release -p earthdata  for better imagery",
             };
             let w = measure_text(note, None, 14, 1.0).width;
             draw_text(note, screen_width() - w - 10.0, screen_height() - 8.0, 14.0, Color::new(1.0, 1.0, 1.0, 0.45));

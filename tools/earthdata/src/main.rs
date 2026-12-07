@@ -1,5 +1,9 @@
-//! One-time builder for the Earth data pyramid in `assets/earth/`:
+//! One-time builder for the Earth data pyramid in `assets/earth/`.
 //!
+//! Default (fast, ~10 s): elevation from AWS Terrain Tiles (zoom 5, resampled to
+//! a 2' ≈ 3.7 km grid) and imagery from Sentinel-2 cloudless at 3.7 km per pixel.
+//!
+//! `--full` (~1 hour, ~1 GB):
 //! * elevation: NOAA ETOPO 2022 (30 arc-seconds ≈ 0.93 km), via NOAA CoastWatch
 //!   ERDDAP. Open ocean is found by flood fill from the deep sea, the big lakes
 //!   whose beds are in the data get flat water surfaces, and dry land below
@@ -10,17 +14,16 @@
 //!
 //! Usage (from the repository root):
 //!     cargo run --release -p earthdata
-//! Options: --out DIR (default assets/earth)  --cache DIR (default
+//! Options: --full  --out DIR (default assets/earth)  --cache DIR (default
 //! target/earth_cache)  --jobs N (default 8). Re-running resumes: finished
-//! downloads are cached. Needs ~3 GB of RAM, ~2 GB of cache disk, and
-//! writes ~0.9 GB of tiles.
+//! downloads are cached. --full needs ~3 GB of RAM, ~2 GB of cache disk, and
+//! writes ~0.8 GB of tiles.
 
 use image::{imageops, ImageBuffer, Rgb, RgbImage};
 use space_physics::terrain::{
     color_tile_path, encode_height_tile, height_tile_path, decode_height_tile, Pyramid, PyramidInfo, OCEAN_CODE, TILE,
 };
 use std::collections::VecDeque;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,14 +33,41 @@ const ETOPO: &str = "https://coastwatch.pfeg.noaa.gov/erddap/griddap/ETOPO_2022_
 const S2: &str = "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless/default/WGS84";
 const USER_AGENT: &str = "spacesim-earthdata/0.1 (one-time asset build)";
 
-/// Elevation: 30" grid = level 5 of the pyramid (64 × 32 tiles).
-const H_LEVEL: u32 = 5;
-const H_W: usize = 64 * TILE; // 43200
-const H_H: usize = 32 * TILE; // 21600
-/// Imagery: level 6 (128 × 64 tiles of 675 px, 2.8125° each) from WMTS zoom 8
-/// (256 px per 0.703125°): 4 × 4 source tiles per pyramid tile.
-const C_LEVEL: u32 = 6;
-const Z: u32 = 8;
+const TERRARIUM: &str = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium";
+
+/// Resolution of a build. Pyramid level L is 2·2^L × 2^L tiles of 675 px.
+/// Imagery level `c_level` comes from WMTS zoom `c_level + 2`
+/// (4 × 4 source tiles of 256 px per pyramid tile).
+struct Res {
+    quality: &'static str,
+    /// Elevation grid = pyramid level `h_level` (h_w × h_h).
+    h_level: u32,
+    h_w: usize,
+    h_h: usize,
+    c_level: u32,
+    z: u32,
+    /// Elevation source: None = ETOPO 2022 30" via ERDDAP (only for h_level 5),
+    /// Some(z) = AWS Terrain Tiles (Terrarium, Web Mercator) at zoom z.
+    terrarium: Option<u32>,
+}
+
+impl Res {
+    fn new(quality: &'static str) -> Self {
+        let (h_level, c_level, terrarium) = match quality {
+            // 0.93 km elevation, 463 m imagery: ~1 hour, ~1 GB
+            "full" => (5, 6, None),
+            // 3.7 km elevation and imagery: ~10 s, ~75 MB download
+            _ => (3, 3, Some(5)),
+        };
+        let h_w = (2 * TILE) << h_level;
+        Res { quality, h_level, h_w, h_h: h_w / 2, c_level, z: c_level + 2, terrarium }
+    }
+}
+
+static RES: std::sync::OnceLock<Res> = std::sync::OnceLock::new();
+fn res() -> &'static Res {
+    RES.get().expect("resolution chosen")
+}
 /// Fill for skipped deep-ocean imagery (s2cloudless open-ocean colour).
 const DEEP: [u8; 3] = [17, 31, 57];
 /// Imagery is only needed where the sea is shallower than this [m].
@@ -95,10 +125,11 @@ struct Args {
     cache: PathBuf,
     jobs: usize,
     elevation_only: bool,
+    full: bool,
 }
 
 fn args() -> Args {
-    let mut a = Args { out: PathBuf::from("assets/earth"), cache: PathBuf::from("target/earth_cache"), jobs: 8, elevation_only: false };
+    let mut a = Args { out: PathBuf::from("assets/earth"), cache: PathBuf::from("target/earth_cache"), jobs: 8, elevation_only: false, full: false };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < v.len() {
@@ -107,13 +138,18 @@ fn args() -> Args {
             "--out" => a.out = val.into(),
             "--cache" => a.cache = val.into(),
             "--jobs" => a.jobs = val.parse().unwrap_or(8).clamp(1, 32),
+            "--full" => {
+                a.full = true;
+                i += 1;
+                continue;
+            }
             "--elevation-only" => {
                 a.elevation_only = true;
                 i += 1;
                 continue;
             }
             "-h" | "--help" => {
-                println!("cargo run --release -p earthdata [-- --out assets/earth --cache target/earth_cache --jobs 8 --elevation-only]");
+                println!("cargo run --release -p earthdata [-- --full --out assets/earth --cache target/earth_cache --jobs 8 --elevation-only]");
                 std::process::exit(0);
             }
             other => {
@@ -126,31 +162,43 @@ fn args() -> Args {
     a
 }
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .user_agent(USER_AGENT)
-        .timeout_connect(Duration::from_secs(30))
-        .timeout_read(Duration::from_secs(300))
-        .try_proxy_from_env(true)
-        .build()
+/// One HTTP client for the whole run: connections are reused, and HTTP/2
+/// servers get all requests multiplexed over one connection.
+fn agent() -> Agent {
+    static AGENT: std::sync::OnceLock<Agent> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            Agent::builder()
+                .user_agent(USER_AGENT)
+                .connect_timeout(Duration::from_secs(30))
+                .timeout(Duration::from_secs(300))
+                .pool_max_idle_per_host(NET_JOBS)
+                .build()
+                .expect("HTTP client")
+        })
+        .clone()
 }
+type Agent = reqwest::blocking::Client;
+
+/// Parallel downloads: AWS (a CDN) takes many; EOX refuses (HTTP 403) more
+/// when too many requests are in flight (32 is safe).
+const NET_JOBS: usize = 64;
+const EOX_JOBS: usize = 32;
 
 /// GET with retries. Ok(None) = 404 (no such tile).
-fn get(agent: &ureq::Agent, url: &str) -> Result<Option<Vec<u8>>, String> {
+fn get(agent: &Agent, url: &str) -> Result<Option<Vec<u8>>, String> {
     let mut last = String::new();
     for attempt in 0..5 {
         if attempt > 0 {
-            std::thread::sleep(Duration::from_secs(2u64 << attempt));
+            std::thread::sleep(Duration::from_millis(250 << attempt));
         }
-        match agent.get(url).call() {
-            Ok(r) => {
-                let mut buf = Vec::new();
-                match r.into_reader().take(200 << 20).read_to_end(&mut buf) {
-                    Ok(_) => return Ok(Some(buf)),
-                    Err(e) => last = e.to_string(),
-                }
-            }
-            Err(ureq::Error::Status(404, _)) => return Ok(None),
+        match agent.get(url).send() {
+            Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => return Ok(None),
+            Ok(r) if r.status().is_success() => match r.bytes() {
+                Ok(b) => return Ok(Some(b.to_vec())),
+                Err(e) => last = e.to_string(),
+            },
+            Ok(r) => last = format!("HTTP {}", r.status()),
             Err(e) => last = e.to_string(),
         }
     }
@@ -180,11 +228,12 @@ fn parallel<T: Send + 'static>(label: &str, items: Vec<T>, jobs: usize, f: impl 
             })
         })
         .collect();
-    let mut last = 0;
+    let (mut last, mut shown) = (0, Instant::now());
     while handles.iter().any(|h| !h.is_finished()) {
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(20));
         let d = done.load(Ordering::Relaxed);
-        if d != last && (d * 100 / total.max(1) != last * 100 / total.max(1) || d == total) {
+        if d != last && (shown.elapsed() > Duration::from_millis(1000) || d == total) {
+            shown = Instant::now();
             let el = start.elapsed().as_secs_f64();
             let eta = if d > 0 { el / d as f64 * (total - d) as f64 } else { 0.0 };
             println!("  {label}: {d}/{total}  ({:.0} s elapsed, ~{:.0} s left)", el, eta);
@@ -219,7 +268,7 @@ fn parse_dods(bytes: &[u8]) -> Result<Vec<f32>, String> {
 }
 
 /// One level-5 elevation tile, pixel-centred, uncoded metres (cached).
-fn etopo_tile(agent: &ureq::Agent, cache: &Path, tx: usize, ty: usize) -> Result<Vec<i16>, String> {
+fn etopo_tile(agent: &Agent, cache: &Path, tx: usize, ty: usize) -> Result<Vec<i16>, String> {
     let path = cache.join("etopo").join(format!("{ty}_{tx}.bin"));
     if let Some(v) = std::fs::read(&path).ok().and_then(|b| decode_height_tile(&b)) {
         return Ok(v);
@@ -231,7 +280,7 @@ fn etopo_tile(agent: &ureq::Agent, cache: &Path, tx: usize, ty: usize) -> Result
     let j_lo = (ty * TILE).saturating_sub(1);
     let j_hi = ty * TILE + TILE - 1;
     let i_lo = tx * TILE;
-    let i_hi = (tx * TILE + TILE).min(H_W - 1);
+    let i_hi = (tx * TILE + TILE).min(res().h_w - 1);
     let (k_lo, k_hi) = (43_198 - 2 * j_hi, 43_198 - 2 * j_lo);
     let (m_lo, m_hi) = (2 * i_lo, 2 * i_hi);
     let url = format!("{ETOPO}?z%5B{k_lo}:2:{k_hi}%5D%5B{m_lo}:2:{m_hi}%5D");
@@ -264,9 +313,9 @@ fn etopo_tile(agent: &ureq::Agent, cache: &Path, tx: usize, ty: usize) -> Result
 }
 
 fn pixel_of(lat: f64, lon: f64) -> (usize, usize) {
-    let x = ((lon + 180.0) / 360.0 * H_W as f64).floor() as i64;
-    let y = ((90.0 - lat) / 180.0 * H_H as f64).floor() as i64;
-    (x.rem_euclid(H_W as i64) as usize, y.clamp(0, H_H as i64 - 1) as usize)
+    let x = ((lon + 180.0) / 360.0 * res().h_w as f64).floor() as i64;
+    let y = ((90.0 - lat) / 180.0 * res().h_h as f64).floor() as i64;
+    (x.rem_euclid(res().h_w as i64) as usize, y.clamp(0, res().h_h as i64 - 1) as usize)
 }
 
 struct Bits(Vec<u64>);
@@ -287,14 +336,14 @@ impl Bits {
 /// 4-connected scanline flood fill (wrapping east–west) over cells where
 /// `inside(index)` holds and that aren't marked yet. Returns cells filled.
 fn flood(seed: (usize, usize), mark: &mut Bits, inside: &dyn Fn(usize) -> bool, on_fill: &mut dyn FnMut(usize)) -> usize {
-    let idx = |x: usize, y: usize| y * H_W + x;
+    let idx = |x: usize, y: usize| y * res().h_w + x;
     if mark.get(idx(seed.0, seed.1)) || !inside(idx(seed.0, seed.1)) {
         return 0;
     }
     let mut count = 0;
     let mut stack = vec![seed];
     while let Some((x, y)) = stack.pop() {
-        let row = y * H_W;
+        let row = y * res().h_w;
         if mark.get(row + x) || !inside(row + x) {
             continue;
         }
@@ -302,8 +351,8 @@ fn flood(seed: (usize, usize), mark: &mut Bits, inside: &dyn Fn(usize) -> bool, 
         let mut west = x;
         let mut n = 1;
         loop {
-            let w = (west + H_W - 1) % H_W;
-            if n >= H_W || mark.get(row + w) || !inside(row + w) {
+            let w = (west + res().h_w - 1) % res().h_w;
+            if n >= res().h_w || mark.get(row + w) || !inside(row + w) {
                 break;
             }
             west = w;
@@ -311,22 +360,22 @@ fn flood(seed: (usize, usize), mark: &mut Bits, inside: &dyn Fn(usize) -> bool, 
         }
         let mut len = 0;
         let mut cx = west;
-        while len < H_W && !mark.get(row + cx) && inside(row + cx) {
+        while len < res().h_w && !mark.get(row + cx) && inside(row + cx) {
             mark.set(row + cx);
             on_fill(row + cx);
             count += 1;
             len += 1;
-            cx = (cx + 1) % H_W;
+            cx = (cx + 1) % res().h_w;
         }
         // queue the start of each run in the rows above and below
         for ny in [y.wrapping_sub(1), y + 1] {
-            if ny >= H_H {
+            if ny >= res().h_h {
                 continue;
             }
-            let nrow = ny * H_W;
+            let nrow = ny * res().h_w;
             let mut in_run = false;
             for k in 0..len {
-                let xx = (west + k) % H_W;
+                let xx = (west + k) % res().h_w;
                 let ok = !mark.get(nrow + xx) && inside(nrow + xx);
                 if ok && !in_run {
                     stack.push((xx, ny));
@@ -338,27 +387,101 @@ fn flood(seed: (usize, usize), mark: &mut Bits, inside: &dyn Fn(usize) -> bool, 
     count
 }
 
-fn build_elevation(a: &Args) -> PyramidInfo {
+/// The global elevation grid (h_w × h_h, metres, row 0 = north) from ETOPO.
+fn etopo_grid(a: &Args) -> Vec<i16> {
     println!("1/3 Elevation: ETOPO 2022, 30\" (64 x 32 tiles of {TILE}^2)");
     let tiles: Vec<(usize, usize)> = (0..32).flat_map(|ty| (0..64).map(move |tx| (tx, ty))).collect();
     let cache = a.cache.clone();
     parallel("ETOPO tiles", tiles, a.jobs.min(4), move |(tx, ty)| etopo_tile(&agent(), &cache, tx, ty).map(|_| ()));
 
-    println!("  assembling the global grid ({H_W} x {H_H})");
-    let mut grid = vec![0i16; H_W * H_H];
+    println!("  assembling the global grid ({} x {})", res().h_w, res().h_h);
+    let mut grid = vec![0i16; res().h_w * res().h_h];
     let ag = agent();
     for ty in 0..32 {
         for tx in 0..64 {
             let t = etopo_tile(&ag, &a.cache, tx, ty).expect("cached tile");
             for y in 0..TILE {
-                let dst = (ty * TILE + y) * H_W + tx * TILE;
+                let dst = (ty * TILE + y) * res().h_w + tx * TILE;
                 grid[dst..dst + TILE].copy_from_slice(&t[y * TILE..(y + 1) * TILE]);
             }
         }
     }
+    grid
+}
+
+/// One Terrarium tile (256 × 256, metres), cached.
+fn terrarium_tile(cache: &Path, z: u32, x: u32, y: u32) -> Result<Vec<i16>, String> {
+    let path = cache.join("terrarium").join(format!("{z}")).join(format!("{x}_{y}.png"));
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(_) => {
+            let url = format!("{TERRARIUM}/{z}/{x}/{y}.png");
+            let b = get(&agent(), &url)?.ok_or_else(|| format!("{url}: 404"))?;
+            std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, &b).map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+            b
+        }
+    };
+    let img = image::load_from_memory(&bytes).map_err(|e| format!("{}: {e}", path.display()))?.to_rgb8();
+    if img.dimensions() != (256, 256) {
+        return Err(format!("{}: unexpected size", path.display()));
+    }
+    // terrarium: height = R·256 + G + B/256 − 32768
+    Ok(img.pixels().map(|p| (p[0] as f64 * 256.0 + p[1] as f64 + p[2] as f64 / 256.0 - 32768.0).round() as i16).collect())
+}
+
+/// The global elevation grid from AWS Terrain Tiles (Web Mercator) at zoom `z`,
+/// resampled bilinearly onto the equirectangular grid. Beyond ±85.05° the
+/// nearest Mercator row is used.
+fn terrarium_grid(a: &Args, z: u32) -> Vec<i16> {
+    let n = 1u32 << z;
+    println!("1/3 Elevation: AWS Terrain Tiles, zoom {z} ({} tiles) -> {} x {} grid", n * n, res().h_w, res().h_h);
+    let items: Vec<(u32, u32)> = (0..n).flat_map(|y| (0..n).map(move |x| (x, y))).collect();
+    let merc = Arc::new(Mutex::new(vec![0i16; (n as usize * 256).pow(2)]));
+    let (m, cache) = (merc.clone(), a.cache.clone());
+    let side = n as usize * 256;
+    parallel("terrain tiles", items, NET_JOBS, move |(x, y)| {
+        let t = terrarium_tile(&cache, z, x, y)?;
+        let mut m = m.lock().unwrap();
+        for r in 0..256 {
+            let dst = (y as usize * 256 + r) * side + x as usize * 256;
+            m[dst..dst + 256].copy_from_slice(&t[r * 256..(r + 1) * 256]);
+        }
+        Ok(())
+    });
+    let merc = Arc::try_unwrap(merc).unwrap().into_inner().unwrap();
+    let (w, h) = (res().h_w, res().h_h);
+    let mut grid = vec![0i16; w * h];
+    let max_lat = (std::f64::consts::PI).sinh().atan();
+    for (y, row) in grid.chunks_mut(w).enumerate() {
+        let lat = (90.0 - (y as f64 + 0.5) * 180.0 / h as f64).to_radians().clamp(-max_lat, max_lat);
+        let my = ((1.0 - (lat.tan() + 1.0 / lat.cos()).ln() / std::f64::consts::PI) * 0.5 * side as f64 - 0.5).clamp(0.0, side as f64 - 1.0);
+        let (y0, fy) = (my.floor() as usize, my.fract());
+        let y1 = (y0 + 1).min(side - 1);
+        for (x, v) in row.iter_mut().enumerate() {
+            let mx = (x as f64 + 0.5) / w as f64 * side as f64 - 0.5;
+            let x0 = mx.floor().rem_euclid(side as f64) as usize;
+            let x1 = (x0 + 1) % side;
+            let fx = mx - mx.floor();
+            let s = |xx: usize, yy: usize| merc[yy * side + xx] as f64;
+            let top = s(x0, y0) * (1.0 - fx) + s(x1, y0) * fx;
+            let bot = s(x0, y1) * (1.0 - fx) + s(x1, y1) * fx;
+            *v = (top * (1.0 - fy) + bot * fy).round() as i16;
+        }
+    }
+    grid
+}
+
+fn build_elevation(a: &Args) -> PyramidInfo {
+    let mut grid = match res().terrarium {
+        Some(z) => terrarium_grid(a, z),
+        None => etopo_grid(a),
+    };
 
     // lakes: flat water surfaces over their beds
-    let mut lake = Bits::new(H_W * H_H);
+    let mut lake = Bits::new(res().h_w * res().h_h);
     for &(name, lat, lon, level, bb) in LAKES {
         let seed = pixel_of(lat, lon);
         let (x0, y1) = pixel_of(bb[0], bb[2]);
@@ -366,7 +489,7 @@ fn build_elevation(a: &Args) -> PyramidInfo {
         let mut cells = Vec::new();
         let g = &grid;
         let inside = |i: usize| {
-            let (x, y) = (i % H_W, i / H_W);
+            let (x, y) = (i % res().h_w, i / res().h_w);
             x >= x0 && x <= x1 && y >= y0 && y <= y1 && (g[i] as f64) < level
         };
         flood(seed, &mut lake, &inside, &mut |i| cells.push(i));
@@ -377,7 +500,7 @@ fn build_elevation(a: &Args) -> PyramidInfo {
     }
 
     // open ocean: everything below sea level connected to the deep sea
-    let mut ocean = Bits::new(H_W * H_H);
+    let mut ocean = Bits::new(res().h_w * res().h_h);
     {
         let g = &grid;
         let lk = &lake;
@@ -392,7 +515,7 @@ fn build_elevation(a: &Args) -> PyramidInfo {
         }
         for i in 0..g.len() {
             if g[i] < -1500 && !ocean.get(i) {
-                total += flood((i % H_W, i / H_W), &mut ocean, &inside, &mut |_| {});
+                total += flood((i % res().h_w, i / res().h_w), &mut ocean, &inside, &mut |_| {});
             }
         }
         println!("  open ocean: {:.1}% of cells", 100.0 * total as f64 / g.len() as f64);
@@ -416,24 +539,33 @@ fn build_elevation(a: &Args) -> PyramidInfo {
     drop(ocean);
     drop(lake);
 
-    println!("  writing elevation levels {H_LEVEL} .. 0");
+    println!("  writing elevation levels {} .. 0", res().h_level);
     let mut level_grid = grid;
-    let (mut w, mut h) = (H_W, H_H);
-    for level in (0..=H_LEVEL).rev() {
+    let (mut w, mut h) = (res().h_w, res().h_h);
+    for level in (0..=res().h_level).rev() {
         let (tx_n, ty_n) = (Pyramid::tiles_x(level) as usize, Pyramid::tiles_y(level) as usize);
         assert_eq!((tx_n * TILE, ty_n * TILE), (w, h));
-        for ty in 0..ty_n {
-            for tx in 0..tx_n {
-                let mut t = vec![0i16; TILE * TILE];
-                for y in 0..TILE {
-                    let src = (ty * TILE + y) * w + tx * TILE;
-                    t[y * TILE..(y + 1) * TILE].copy_from_slice(&level_grid[src..src + TILE]);
-                }
-                let p = height_tile_path(&a.out, level, tx as u32, ty as u32);
-                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-                std::fs::write(p, encode_height_tile(&t)).unwrap();
+        // compress the tiles on all cores
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            for _ in 0..a.jobs {
+                sc.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= tx_n * ty_n {
+                        break;
+                    }
+                    let (tx, ty) = (i % tx_n, i / tx_n);
+                    let mut t = vec![0i16; TILE * TILE];
+                    for y in 0..TILE {
+                        let src = (ty * TILE + y) * w + tx * TILE;
+                        t[y * TILE..(y + 1) * TILE].copy_from_slice(&level_grid[src..src + TILE]);
+                    }
+                    let p = height_tile_path(&a.out, level, tx as u32, ty as u32);
+                    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                    std::fs::write(p, encode_height_tile(&t)).unwrap();
+                });
             }
-        }
+        });
         if level == 0 {
             break;
         }
@@ -458,19 +590,19 @@ fn build_elevation(a: &Args) -> PyramidInfo {
         w = nw;
         h = nh;
     }
-    PyramidInfo { height_levels: H_LEVEL + 1, color_levels: C_LEVEL + 1, min_height: lo, max_height: hi }
+    PyramidInfo { height_levels: res().h_level + 1, color_levels: res().c_level + 1, min_height: lo, max_height: hi }
 }
 
 // ------------------------------------------------------------------- imagery
 
-/// Is imagery needed for the region [x0, x1) × [y0, y1) of the 30" grid?
+/// Is imagery needed for the region [x0, x1) × [y0, y1) of the elevation grid?
 fn needs_imagery(l5: &[Arc<[i16]>], x0: f64, x1: f64, y0: f64, y1: f64) -> bool {
-    let (xa, xb) = ((x0.floor() as i64 - 2).max(0), (x1.ceil() as i64 + 2).min(H_W as i64));
-    let (ya, yb) = ((y0.floor() as i64 - 2).max(0), (y1.ceil() as i64 + 2).min(H_H as i64));
+    let (xa, xb) = ((x0.floor() as i64 - 2).max(0), (x1.ceil() as i64 + 2).min(res().h_w as i64));
+    let (ya, yb) = ((y0.floor() as i64 - 2).max(0), (y1.ceil() as i64 + 2).min(res().h_h as i64));
     for y in ya..yb {
         for x in xa..xb {
             let (tx, ty) = (x as usize / TILE, y as usize / TILE);
-            let v = l5[ty * 64 + tx][(y as usize % TILE) * TILE + x as usize % TILE] as i32;
+            let v = l5[ty * Pyramid::tiles_x(res().h_level) as usize + tx][(y as usize % TILE) * TILE + x as usize % TILE] as i32;
             if v > OCEAN_CODE as i32 - DEEP_SKIP {
                 return true;
             }
@@ -479,22 +611,30 @@ fn needs_imagery(l5: &[Arc<[i16]>], x0: f64, x1: f64, y0: f64, y1: f64) -> bool 
     false
 }
 
-fn s2_tile(agent: &ureq::Agent, cache: &Path, col: u32, row: u32) -> Result<RgbImage, String> {
-    let path = cache.join("s2").join(format!("{Z}")).join(format!("{row}_{col}.jpg"));
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(_) => {
-            let url = format!("{S2}/{Z}/{row}/{col}.jpg");
-            match get(agent, &url)? {
-                Some(b) => {
-                    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-                    std::fs::write(&path, &b).map_err(|e| e.to_string())?;
-                    b
-                }
-                None => return Ok(ImageBuffer::from_pixel(256, 256, Rgb(DEEP))),
-            }
-        }
-    };
+fn s2_path(cache: &Path, col: u32, row: u32) -> PathBuf {
+    cache.join("s2").join(format!("{}", res().z)).join(format!("{row}_{col}.jpg"))
+}
+
+/// Download a source tile into the cache (an empty file marks "no such tile").
+fn s2_fetch(cache: &Path, col: u32, row: u32) -> Result<(), String> {
+    let path = s2_path(cache, col, row);
+    if path.exists() {
+        return Ok(());
+    }
+    let url = format!("{S2}/{}/{row}/{col}.jpg", res().z);
+    let b = get(&agent(), &url)?.unwrap_or_default();
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, &b).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+fn s2_tile(cache: &Path, col: u32, row: u32) -> Result<RgbImage, String> {
+    let path = s2_path(cache, col, row);
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Ok(ImageBuffer::from_pixel(256, 256, Rgb(DEEP)));
+    }
     image::load_from_memory(&bytes).map(|i| i.to_rgb8()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -508,19 +648,25 @@ fn save_jpeg(img: &RgbImage, path: &Path) -> Result<(), String> {
 }
 
 fn build_imagery(a: &Args) {
-    println!("2/3 Imagery: Sentinel-2 cloudless (EOX), 463 m/px, level {C_LEVEL} = 128 x 64 tiles");
-    let l5: Vec<Arc<[i16]>> = (0..32u32)
-        .flat_map(|ty| (0..64u32).map(move |tx| (tx, ty)))
-        .map(|(tx, ty)| Arc::from(decode_height_tile(&std::fs::read(height_tile_path(&a.out, H_LEVEL, tx, ty)).unwrap()).unwrap()))
+    println!("2/3 Imagery: Sentinel-2 cloudless (EOX), {:.0} m/px, level {} = {} x {} tiles",
+        40_075_000.0 / (TILE << (res().c_level + 1)) as f64,
+        res().c_level,
+        Pyramid::tiles_x(res().c_level),
+        Pyramid::tiles_y(res().c_level)
+    );
+    let (hx, hy) = (Pyramid::tiles_x(res().h_level), Pyramid::tiles_y(res().h_level));
+    let l5: Vec<Arc<[i16]>> = (0..hy)
+        .flat_map(|ty| (0..hx).map(move |tx| (tx, ty)))
+        .map(|(tx, ty)| Arc::from(decode_height_tile(&std::fs::read(height_tile_path(&a.out, res().h_level, tx, ty)).unwrap()).unwrap()))
         .collect();
     let l5 = Arc::new(l5);
-    // source tile (col,row) covers 0.703125° = 84.375 px of the 30" grid
-    let src_px = H_W as f64 / 512.0;
+    // width of one source tile in elevation-grid pixels
+    let src_px = res().h_w as f64 / (2u32 << res().z) as f64;
     let mut work = Vec::new();
     let mut needed_src = 0;
-    for cy in 0..64u32 {
-        for cx in 0..128u32 {
-            if color_tile_path(&a.out, C_LEVEL, cx, cy).exists() {
+    for cy in 0..Pyramid::tiles_y(res().c_level) {
+        for cx in 0..Pyramid::tiles_x(res().c_level) {
+            if color_tile_path(&a.out, res().c_level, cx, cy).exists() {
                 continue;
             }
             let mut need = [[false; 4]; 4];
@@ -539,24 +685,31 @@ fn build_imagery(a: &Args) {
         }
     }
     println!("  {} pyramid tiles to build from {} source tiles (deep ocean skipped)", work.len(), needed_src);
+    let sources: Vec<(u32, u32)> = work
+        .iter()
+        .flat_map(|&(cx, cy, need)| {
+            (0..16u32).filter(move |i| need[*i as usize / 4][*i as usize % 4]).map(move |i| (cx * 4 + i % 4, cy * 4 + i / 4))
+        })
+        .collect();
+    let cache = a.cache.clone();
+    parallel("imagery downloads", sources, EOX_JOBS, move |(col, row)| s2_fetch(&cache, col, row));
     let (out, cache) = (a.out.clone(), a.cache.clone());
     parallel("imagery tiles", work, a.jobs, move |(cx, cy, need)| {
-        let ag = agent();
         let mut big: RgbImage = ImageBuffer::from_pixel(1024, 1024, Rgb(DEEP));
         for (b, row) in need.iter().enumerate() {
             for (k, &n) in row.iter().enumerate() {
                 if n {
-                    let t = s2_tile(&ag, &cache, cx * 4 + k as u32, cy * 4 + b as u32)?;
+                    let t = s2_tile(&cache, cx * 4 + k as u32, cy * 4 + b as u32)?;
                     imageops::replace(&mut big, &t, k as i64 * 256, b as i64 * 256);
                 }
             }
         }
         let small = imageops::resize(&big, TILE as u32, TILE as u32, imageops::FilterType::Lanczos3);
-        save_jpeg(&small, &color_tile_path(&out, C_LEVEL, cx, cy))
+        save_jpeg(&small, &color_tile_path(&out, res().c_level, cx, cy))
     });
 
-    println!("3/3 Imagery levels {} .. 0", C_LEVEL - 1);
-    for level in (0..C_LEVEL).rev() {
+    println!("3/3 Imagery levels {} .. 0", res().c_level - 1);
+    for level in (0..res().c_level).rev() {
         let (nx, ny) = (Pyramid::tiles_x(level), Pyramid::tiles_y(level));
         let items: Vec<(u32, u32)> = (0..ny).flat_map(|y| (0..nx).map(move |x| (x, y))).collect();
         let out = a.out.clone();
@@ -581,9 +734,22 @@ fn build_imagery(a: &Args) {
 
 fn main() {
     let a = args();
+    let _ = RES.set(Res::new(if a.full { "full" } else { "fast" }));
     std::fs::create_dir_all(&a.out).unwrap();
     std::fs::create_dir_all(&a.cache).unwrap();
     let t0 = Instant::now();
+    // a build of another quality is replaced (a pyramid without a marker is a --full one)
+    let marker = a.out.join("quality.txt");
+    let had = std::fs::read_to_string(&marker).ok().map(|s| s.trim().to_string());
+    let had = had.or_else(|| a.out.join("pyramid.txt").exists().then(|| "full".to_string()));
+    if had.as_deref().is_some_and(|q| q != res().quality) {
+        println!("replacing the {} build in {} with a {} one", had.unwrap(), a.out.display(), res().quality);
+        for d in ["height", "color"] {
+            let _ = std::fs::remove_dir_all(a.out.join(d));
+        }
+        let _ = std::fs::remove_file(a.out.join("pyramid.txt"));
+    }
+    std::fs::write(&marker, res().quality).unwrap();
     let info = match PyramidInfo::read(&a.out) {
         // elevation already built (pyramid.txt is written last for it)
         Ok(info) if height_tile_path(&a.out, 0, 0, 0).exists() => {
@@ -602,12 +768,20 @@ fn main() {
     }
     build_imagery(&a);
     info.write(&a.out).unwrap();
+    let elevation = if res().terrarium.is_some() {
+        "Elevation: Terrain Tiles on AWS (Mapzen/Tilezen terrarium: ETOPO1, SRTM, GMTED2010 and others,\n\
+         see https://github.com/tilezen/joerd/blob/master/docs/attribution.md).\n"
+    } else {
+        "Elevation: NOAA NCEI ETOPO 2022 (15 arc-second, sampled to 30 arc-second), public domain.\n"
+    };
     std::fs::write(
         a.out.join("SOURCES.txt"),
-        "Elevation: NOAA NCEI ETOPO 2022 (15 arc-second, sampled to 30 arc-second), public domain.\n\
-         Imagery: Sentinel-2 cloudless - https://s2maps.eu by EOX IT Services GmbH\n\
-         (Contains modified Copernicus Sentinel data 2016 & 2017), CC BY 4.0.\n",
+        format!(
+            "{elevation}Imagery: Sentinel-2 cloudless - https://s2maps.eu by EOX IT Services GmbH\n\
+             (Contains modified Copernicus Sentinel data 2016 & 2017), CC BY 4.0.\n"
+        ),
     )
     .unwrap();
-    println!("done in {:.0} min -> {}", t0.elapsed().as_secs_f64() / 60.0, a.out.display());
+    let secs = t0.elapsed().as_secs_f64();
+    println!("done in {} -> {}", if secs < 120.0 { format!("{secs:.0} s") } else { format!("{:.0} min", secs / 60.0) }, a.out.display());
 }

@@ -66,15 +66,14 @@ Everything in `presets::sol_system()` is real data at the J2000 epoch:
   Gas giants have no surface: their altitude is measured from the 1-bar level, and the probe is crushed
   150 km below it. Tests check the tables against published values, such as Venus at 1 bar near 50 km and Titan's 5.4 kg/m³ surface density.
 - **Elevation** (used by both the physics and the renderer):
-  - Earth: NOAA ETOPO 2022 at 30″ (≈0.9 km) once you have built the local Earth dataset (below),
-    otherwise ETOPO1 at 2048×1024. The ocean is the surface; lakes and dry basins keep their real heights
+  - Earth: the local Earth dataset once you have built it (below), otherwise ETOPO1 at 2048×1024. The ocean is the surface; lakes and dry basins keep their real heights
   - Moon: LRO LOLA
   - Mars: MGS MOLA
 
   Landing, crashing and impact prediction all use the real terrain height.
 - **Imagery:** Solar System Scope textures (CC BY 4.0, based on NASA data) for every body, plus Earth's
   night lights and the Milky Way sky in galactic coordinates. There are no clouds. With the local Earth
-  dataset, Earth uses cloud-free Sentinel-2 imagery at 463 m per pixel.
+  dataset, Earth uses cloud-free Sentinel-2 imagery (3.7 km, or 463 m with `--full`).
 
 `assets/` already holds the converted data, about 26 MB at 2048×1024 elevation.
 To rebuild it from the original sources:
@@ -86,21 +85,23 @@ python3 tools/fetch_assets.py
 The Venus (Magellan) and Mercury (MESSENGER) elevation maps are on the USGS server, which refused
 automated downloads when this was built. The script will add them if it can reach that server.
 
-#### 500 m Earth (built once, no streaming)
+#### Better Earth data (built once, no streaming)
 
 ```bash
-cargo run --release -p earthdata       # ≈1 hour; downloads ≈1.2 GB once, writes ≈1 GB to assets/earth/
+cargo run --release -p earthdata            # ~30 s: 3.7 km imagery and elevation, ~75 MB download
+cargo run --release -p earthdata -- --full  # ~1 hour: 463 m imagery, 0.9 km elevation, ~1.2 GB download
 ```
 
-This builds a tile pyramid in `assets/earth/` (git-ignored) that the viewer and the physics read from
-local disk; nothing is streamed while you play.
+Either one builds a tile pyramid in `assets/earth/` (git-ignored) that the viewer and the physics read
+from local disk; nothing is streamed while you play. Running the other mode replaces the dataset.
 
-- **Elevation:** 43200×21600 (30″, ≈0.9 km), 7 levels, from NOAA ETOPO 2022 (public domain). Lakes,
-  inland seas and the ocean are found by flood fill, so the Caspian, the Great Lakes and the Dead Sea
-  keep their real levels. Ocean depth is stored only down to 400 m, which is all the shading needs.
-- **Imagery:** 86400×43200 (463 m per pixel), 8 levels of 675 px JPEG tiles, from
-  *Sentinel-2 cloudless - https://s2maps.eu by EOX IT Services GmbH (Contains modified Copernicus
-  Sentinel data 2016 & 2017)*, CC BY 4.0. Open ocean tiles are left out and drawn by the shader.
+- **Imagery:** *Sentinel-2 cloudless - https://s2maps.eu by EOX IT Services GmbH (Contains modified
+  Copernicus Sentinel data 2016 & 2017)*, CC BY 4.0, as 675 px JPEG tiles. Open-ocean tiles are left
+  out and drawn by the shader.
+- **Elevation:** the default build uses Terrain Tiles on AWS (Mapzen/Tilezen: ETOPO1, SRTM, GMTED2010
+  and others) reprojected to a 2′ grid; `--full` uses NOAA ETOPO 2022 at 30″ (public domain). Lakes,
+  inland seas and the ocean are found by flood fill, so the Caspian and the Dead Sea keep their real
+  levels. Ocean depth is stored only down to 400 m, which is all the shading needs.
 
 Downloads are cached in `target/earth_cache/`, so an interrupted build picks up where it stopped.
 The viewer shows the attribution while the dataset is in use.
