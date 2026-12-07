@@ -466,7 +466,7 @@ void main() {
         float dk = length(v_world) * 0.001;
         vec3 p = ro + rd * dk;
         vec3 sunc = sun_trans(p) * 1.25;
-        if (atm_oz.w > 0.5) sunc *= cloud_shadow(p);
+        if (atm_oz.w > 0.5) sunc *= cloud_shadow(p, dk * atm_cl.y);
         float lambert = max(dot(n, l), 0.0) * (1.0 + dsum * 0.8);
         float day = smoothstep(-0.15, 0.35, geo) * sun_dir.w;
         vec3 sky = atm_ray.rgb / max(atm_ray.b, 1e-6) * 0.07 * day + 0.002;

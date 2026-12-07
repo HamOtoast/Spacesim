@@ -265,7 +265,8 @@ const WEATHER_W: usize = 1024;
 const WEATHER_H: usize = 512;
 
 /// Procedural weather (equirectangular, column 0 = 180° W):
-/// R: cloud coverage, G: cloud type (0 stratus, 0.5 cumulus, 1 cumulonimbus), B: cirrus.
+/// R: convective cloud coverage, G: cloud type (0 stratocumulus, 0.35 cumulus,
+/// 0.65 towering cumulus, 1 cumulonimbus), B: cirrus, A: frontal (altostratus) layer.
 fn weather_map() -> Vec<u8> {
     // storm centres in the mid-latitudes (deterministic)
     let storms: Vec<([f64; 3], f64, f64)> = (0..18)
@@ -310,20 +311,28 @@ fn weather_map() -> Vec<u8> {
                             let al = lat.abs().to_degrees();
                             let g = |m: f64, w: f64| (-((al - m) / w).powi(2)).exp();
                             let itcz = (-((lat.to_degrees() - 5.0) / 9.0).powi(2)).exp();
-                            let subtrop = g(26.0, 8.0);
-                            let midlat = g(52.0, 13.0);
-                            let polar = ((al - 62.0) / 18.0).clamp(0.0, 1.0);
-                            let climate = (0.56 + 0.28 * itcz - 0.24 * subtrop + 0.22 * midlat + 0.12 * polar + 0.3 * storm).clamp(0.05, 0.97);
-                            // large weather systems, then cloud streets / cells
+                            let subtrop = g(24.0, 8.0);
+                            let midlat = g(52.0, 12.0);
+                            let polar = ((al - 60.0) / 15.0).clamp(0.0, 1.0);
+                            let climate = (0.5 + 0.25 * itcz - 0.2 * subtrop + 0.15 * midlat + 0.15 * polar + 0.25 * storm).clamp(0.05, 0.95);
+                            // large weather systems, then smaller cloud fields
                             let big = fbm(p.map(|v| v * 3.0), 5, 1);
                             let cells = fbm(p.map(|v| v * 22.0), 3, 2);
                             let n = big * 0.75 + cells * 0.35;
-                            let cov = ((n + 0.5 - (1.0 - climate) * 0.85) * 1.9).clamp(0.0, 1.0);
-                            // type: deep convection in the ITCZ, fair-weather cumulus in the trades,
-                            // frontal stratiform in storms, stratus near the poles
-                            let conv = (itcz * 0.9 + 0.3 * fbm(p.map(|v| v * 9.0), 3, 3)).clamp(0.0, 1.0);
-                            let ty = (0.45 + 0.5 * conv * cov - 0.25 * storm * (1.0 - itcz) - 0.3 * polar).clamp(0.0, 1.0);
-                            // cirrus: streaks along the jet streams and anvils over the ITCZ
+                            let mut cov = ((n + 0.5 - (1.0 - climate) * 0.85) * 1.7).clamp(0.0, 1.0);
+                            // marine stratocumulus decks on the subtropical / polar oceans
+                            let deck = ((fbm(p.map(|v| v * 4.0), 4, 5) + 0.05) * 3.0).clamp(0.0, 1.0) * (subtrop * 0.8 + polar * 0.9 + midlat * 0.3);
+                            cov = cov.max(deck * 0.9);
+                            // type: thunderstorms in the ITCZ and storm cores, trade cumulus,
+                            // towering cumulus behind fronts, stratocumulus decks
+                            let conv = (itcz * 1.1 + 0.45 * fbm(p.map(|v| v * 9.0), 3, 3) + 0.25 * midlat * (1.0 - storm)).clamp(0.0, 1.0);
+                            let ty = (0.3 + 0.75 * conv * (0.4 + 0.6 * cov) - 0.35 * deck - 0.15 * polar).clamp(0.0, 1.0);
+                            // frontal stratiform bands: spiral arms of the storms and long zonal bands
+                            let band = fbm([p[0] * 3.0, p[1] * 3.0, p[2] * 16.0], 4, 6);
+                            let front = (((band + 0.15) * 2.5).clamp(0.0, 1.0) * (midlat * 0.8 + storm * 0.8)
+                                + storm * storm * 0.6)
+                                .clamp(0.0, 1.0);
+                            // cirrus: streaks along the jet streams and anvil debris over the ITCZ
                             let streak = fbm([p[0] * 2.5, p[1] * 2.5, p[2] * 14.0], 4, 4);
                             let jets = g(42.0, 10.0) + itcz * 0.6 + storm * 0.5;
                             let ci = ((streak + 0.2) * 2.0 * jets).clamp(0.0, 1.0);
@@ -331,7 +340,7 @@ fn weather_map() -> Vec<u8> {
                             row[o] = (cov * 255.0) as u8;
                             row[o + 1] = (ty * 255.0) as u8;
                             row[o + 2] = (ci * 255.0) as u8;
-                            row[o + 3] = 255;
+                            row[o + 3] = (front * 255.0) as u8;
                         }
                         rows.push((y, row));
                     }
@@ -408,10 +417,10 @@ uniform vec4 atm_mode;
 
 const float PI = 3.14159265;
 const float E_SUN = 20.0;
-const float CL_BOT = 1.4;
-const float CL_TOP = 10.0;
-const float CI_ALT = 10.5;
-const float SIGMA = 9.0;
+const float CL_BOT = 1.2;
+const float CL_TOP = 11.0;
+const float CI_ALT = 11.5;
+const float SIGMA = 7.0;
 
 vec2 sphere_hit(vec3 ro, vec3 rd, float r) {
     float b = dot(ro, rd);
@@ -502,51 +511,111 @@ vec4 weather_at(vec3 bf) {
     return texture2D(weather, vec2(fract(lon / (2.0 * PI) + 0.5), 0.5 - lat / PI));
 }
 
-// `fp`: size of a pixel at p [km]; detail that would alias fades into smooth coverage
+// Expected value of clamp((x - e0) / (e1 - e0)) when x is spread uniformly over ±spread:
+// lets sub-pixel noise fade into its average instead of popping (cloud LOD).
+float soft_ramp(float x, float e0, float e1, float spread) {
+    float w = e1 - e0 + 2.0 * spread;
+    return clamp((x - 0.5 * (e0 + e1)) / w + 0.5, 0.0, 1.0);
+}
+
+// Cloud density (0…1) at p. `fp`: size of a pixel there [km]. Noise smaller than
+// the pixel is replaced by its mean and spread, so a field of small cumulus seen
+// from far away becomes a thin veil of the same average opacity rather than
+// noise, and nothing pops as the camera moves.
+// 1 for view rays; 0 for sun rays, which reach a cloud's lit surface and see its
+// full density even where the view ray sees only an area average
+float cl_thin = 1.0;
+
 float cloud_density(vec3 p, float fp) {
     float h = length(p) - atm_a.x;
-    float hn = (h - CL_BOT) / (CL_TOP - CL_BOT);
-    if (hn < 0.0 || hn > 1.0) return 0.0;
+    if (h < CL_BOT || h > CL_TOP) return 0.0;
     vec3 bf = wind_pos(p);
     vec4 w = weather_at(bf);
     float cov = clamp(w.r * atm_mie.w, 0.0, 1.0);
-    if (cov < 0.03) return 0.0;
+    float fr = clamp(w.a * min(atm_mie.w, 1.5), 0.0, 1.0);
+    if (cov < 0.02 && fr < 0.02) return 0.0;
     float ty = w.g;
-    // height profiles: stratus (thin, low), cumulus, cumulonimbus (to the tropopause)
-    float st = smoothstep(0.0, 0.03, hn) * (1.0 - smoothstep(0.08, 0.14, hn));
-    float cu = smoothstep(0.0, 0.06, hn) * (1.0 - smoothstep(0.22 + 0.15 * cov, 0.45 + 0.15 * cov, hn));
-    float cb = smoothstep(0.0, 0.06, hn) * (1.0 - smoothstep(0.8, 1.0, hn));
-    float grad = ty < 0.5 ? mix(st, cu, ty * 2.0) : mix(cu, cb, ty * 2.0 - 1.0);
-    if (grad <= 0.0) return 0.0;
-    float far = smoothstep(1.5, 7.0, fp);
-    // coarse octave (~150 km cells): breaks big systems into cells and ragged edges from far away
-    vec4 nf = noise3(bf / 150.0 + vec3(17.0, 3.0, 9.0));
-    float shape = clamp(0.35 + 0.55 * remap(nf.r, (nf.g * 0.7 + nf.b * 0.3) - 1.0, 1.0, 0.0, 1.0), 0.0, 1.0);
-    if (far < 1.0) {
-        vec4 n = noise3(bf / 26.0);
-        float fbm = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
-        shape = mix(remap(n.r, fbm - 1.0, 1.0, 0.0, 1.0), shape, far);
+    // ~40 km clusters: groups of cells, storm cores, anvil extent
+    // (two tiling samples at incommensurate scales and orientations, so no grid shows)
+    vec4 nc = noise3(bf / 150.0 + vec3(17.0, 3.0, 9.0));
+    vec4 nd = noise3(mat3(0.36, 0.48, -0.8, -0.8, 0.6, 0.0, 0.48, 0.64, 0.6) * bf / 97.0);
+    float cl0 = clamp(remap(nc.r, (nc.g * 0.7 + nc.b * 0.3) - 1.0, 1.0, 0.0, 1.0), 0.0, 1.0);
+    float cl1 = clamp(remap(nd.r, (nd.g * 0.7 + nd.b * 0.3) - 1.0, 1.0, 0.0, 1.0), 0.0, 1.0);
+    float cluster = clamp((cl0 + cl1 - 1.0) * 1.3 + 0.5, 0.0, 1.0);
+    // ~3 km cells (individual cumulus, stratocumulus lumps); fade when sub-pixel
+    float fc = smoothstep(0.5, 2.5, fp);
+    float cell = 0.5;
+    if (fc < 1.0) {
+        vec4 n = noise3(bf / 22.0 + vec3(0.0, 0.0, atm_cl.x * 1e-6));
+        float wl = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
+        cell = mix(clamp(remap(n.r, wl - 1.0, 1.0, 0.0, 1.0), 0.0, 1.0), 0.5, fc);
     }
-    float c = clamp(remap(shape * grad, 1.0 - cov, 1.0, 0.0, 1.0), 0.0, 1.0) * cov;
-    if (c <= 0.0) return 0.0;
-    if (fp < 0.25) {
-        vec4 d = noise3(bf / 3.0 + vec3(0.0, 0.0, atm_cl.x * 2e-5));
-        float df = d.g * 0.625 + d.b * 0.25 + d.a * 0.125;
-        df = mix(df, 1.0 - df, clamp(hn * 6.0, 0.0, 1.0)); // wispy bases, billowy tops
-        c = clamp(remap(c, df * 0.3, 1.0, 0.0, 1.0), 0.0, 1.0);
+    float spread = 0.32 * fc;
+    float far = 0.0;   // how much of the result is an area average
+
+    // ---- convective family: stratocumulus, cumulus, towering cumulus, cumulonimbus
+    float d = 0.0;
+    float topk = ty < 0.35 ? mix(2.2, 3.4, ty / 0.35) : mix(3.4, CL_TOP - 0.4, smoothstep(0.35, 1.0, ty));
+    // towers grow out of the strongest clusters
+    float top = CL_BOT + (topk - CL_BOT) * mix(1.0, 0.45 + 0.75 * cluster, smoothstep(0.3, 0.6, ty));
+    float hr = (h - CL_BOT) / (top - CL_BOT);
+    if (hr < 1.0 && cov > 0.02) {
+        float sc = 1.0 - smoothstep(0.0, 0.35, ty);   // stratocumulus: flat lumpy deck
+        float x = mix(cluster * 0.45 + cell * 0.8, cell * 0.6 + 0.45, sc);
+        // threshold rises with height: flat bases, rounded (cauliflower) domes
+        float thr = 0.98 - cov * 0.8 + mix(0.55 * hr * hr, 0.25 * hr, sc);
+        d = soft_ramp(x, thr, thr + 0.16, spread) * smoothstep(0.0, 0.05, hr);
+        far = fc;
     }
-    return c;
+    // anvil: flat sheet that spreads from cumulonimbus tops under the tropopause
+    float cb = smoothstep(0.75, 0.95, ty) * cov;
+    if (cb > 0.0 && h > CL_TOP - 2.4) {
+        float ah = (h - (CL_TOP - 2.4)) / 2.4;
+        float a = soft_ramp(cluster + 0.15 * cell, 0.85 - 0.45 * cb, 1.0 - 0.45 * cb, spread * 0.3);
+        a *= smoothstep(0.0, 0.3, ah) * (1.0 - smoothstep(0.75, 1.0, ah));
+        d = max(d, a * 0.7);
+    }
+    // ---- frontal layer (altostratus / nimbostratus): streaky sheets 2.5–7 km
+    if (fr > 0.02 && h > 2.0 && h < 7.5) {
+        vec3 q = vec3(bf.x / 80.0, bf.y / 80.0, bf.z / 28.0);
+        vec4 n = noise3(q + vec3(5.0, 11.0, 2.0));
+        float st = n.r * 0.55 + n.g * 0.3 + cell * 0.25;
+        float base = 2.6 + 1.2 * n.b, ftop = 4.8 + 2.4 * fr * n.g;
+        float vp = smoothstep(base - 0.3, base + 0.4, h) * (1.0 - smoothstep(ftop - 0.8, ftop, h));
+        float f = soft_ramp(st, 1.0 - fr * 0.75, 1.15 - fr * 0.75, spread * 0.6) * vp * 0.55;
+        d = max(d, f);
+    }
+    if (d <= 0.0) return 0.0;
+    // ~300 m detail: wispy bases, billowy tops; fades out when sub-pixel
+    float fd = smoothstep(0.06, 0.4, fp);
+    if (fd < 1.0) {
+        vec4 n = noise3(bf / 3.0 + vec3(0.0, 0.0, atm_cl.x * 2e-5));
+        float df = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
+        df = mix(df, 1.0 - df, clamp(hr * 4.0, 0.0, 1.0));
+        float er = clamp(remap(d, df * 0.35, 1.0, 0.0, 1.0), 0.0, 1.0);
+        d = mix(er, d * 0.82, fd);
+    }
+    // an area average of opaque puffs lets light through the gaps: convert the
+    // covered fraction to an equivalent thin density over the layer
+    if (far > 0.0 && cl_thin > 0.5) {
+        float layer = max(top - CL_BOT, 0.8);
+        float thin = -log(1.0 - 0.96 * clamp(d, 0.0, 1.0)) / (SIGMA * layer * 0.6);
+        d = mix(d, min(thin, d), far);
+    }
+    return d;
 }
 
-float light_od(vec3 p) {
+float light_od(vec3 p, float fp) {
+    cl_thin = 0.0;
     float od = 0.0;
     float stp = 0.18;
     vec3 q = p;
     for (int j = 0; j < 6; j++) {
         q += atm_sun.xyz * stp;
-        od += cloud_density(q, max(stp, 0.3)) * stp;
+        od += cloud_density(q, max(stp, fp)) * stp;
         stp *= 1.7;
     }
+    cl_thin = 1.0;
     return od * SIGMA;
 }
 
@@ -556,30 +625,32 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
     float T = 1.0;
     float wsum = 0.0, tsum = 0.0;
     float nu = dot(rd, atm_sun.xyz);
-    float len = min(c1 - c0, 180.0);
+    float len = min(c1 - c0, 220.0);
     float dt = len / 64.0;
     float t = c0 + dt * jitter;
     vec3 sky = vec3(0.32, 0.5, 0.95);
     for (int i = 0; i < 64; i++) {
         if (T < 0.02 || t > c0 + len) break;
         vec3 p = ro + rd * t;
-        float d = cloud_density(p, t * atm_cl.y);
+        float fp = t * atm_cl.y;
+        float d = cloud_density(p, fp);
         if (d > 0.0) {
             float ext = d * SIGMA;
-            float od = light_od(p);
+            float od = light_od(p, fp);
             vec3 sunc = sun_trans(p) * E_SUN;
             // multiple-scattering octaves (brighter, softer interiors) and silver lining
             float ms = 0.0;
             float a = 1.0, b = 1.0, g = 1.0;
             for (int k = 0; k < 3; k++) {
                 ms += a * exp(-od * b) * (phase_hg(nu, 0.72 * g) * 0.7 + phase_hg(nu, -0.25 * g) * 0.3);
-                a *= 0.5; b *= 0.4; g *= 0.5;
+                a *= 0.5; b *= 0.5; g *= 0.5;
             }
-            float powder = 1.0 - 0.75 * exp(-ext * 0.6);
-            float hn = clamp((length(p) - atm_a.x - CL_BOT) / (CL_TOP - CL_BOT), 0.0, 1.0);
+            float powder = 1.0 - 0.8 * exp(-ext * 0.8);
+            float hn = clamp((length(p) - atm_a.x - CL_BOT) / 6.0, 0.0, 1.0);
             float day = smoothstep(-0.12, 0.3, dot(normalize(p), atm_sun.xyz)) * atm_sun.w;
-            vec3 amb = (sky * (0.45 + 0.55 * hn) + vec3(0.25) * (1.0 - hn) * 0.4) * day * E_SUN * 0.045;
-            vec3 S = sunc * ms * powder * 2.2 + amb;
+            // sky light from above, less of it deep inside and under the cloud
+            vec3 amb = (sky * (0.3 + 0.7 * hn) + vec3(0.2) * (1.0 - hn) * 0.3) * day * E_SUN * 0.04 * exp(-od * 0.08);
+            vec3 S = sunc * ms * powder * 2.4 + amb;
             float tr = exp(-ext * dt);
             float w = T * (1.0 - tr);
             L += S * w;
@@ -599,9 +670,12 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     vec3 bf = wind_pos(p);
     float c = weather_at(bf).b;
     if (c < 0.02) return vec4(0.0);
-    vec4 n = noise3(vec3(bf.x / 90.0, bf.y / 90.0, bf.z / 14.0));
-    vec4 m = noise3(bf / 11.0);
-    float d = clamp((n.r * 0.7 + m.g * 0.5 - (1.15 - c)) * 2.5, 0.0, 1.0) * 0.55;
+    // streaky along the jets; fine fibres fade to their mean when sub-pixel
+    float fp = t * atm_cl.y;
+    vec4 n = noise3(vec3(bf.x / 90.0, bf.y / 90.0, bf.z / 22.0));
+    float fib = 0.5;
+    if (fp < 1.5) fib = mix(noise3(vec3(bf.x / 25.0, bf.y / 25.0, bf.z / 6.0)).g, 0.5, smoothstep(0.3, 1.5, fp));
+    float d = soft_ramp(n.r * 0.7 + fib * 0.5, 1.15 - c, 1.55 - c, 0.25 * smoothstep(0.3, 1.5, fp)) * 0.5;
     if (d <= 0.0) return vec4(0.0);
     float nu = dot(rd, atm_sun.xyz);
     vec3 sunc = sun_trans(p) * E_SUN;
@@ -653,17 +727,18 @@ vec3 tonemap(vec3 L) {
     return 1.0 - exp(-L * atm_cam.w);
 }
 
-// fraction of sunlight that gets through the clouds to the point p on the ground
-float cloud_shadow(vec3 p) {
+// fraction of sunlight that gets through the clouds to the point p on the ground;
+// `fp`: pixel size there [km], the same LOD as the clouds themselves
+float cloud_shadow(vec3 p, float fp) {
     vec3 l = atm_sun.xyz;
     float mu = max(dot(normalize(p), l), 0.08);
     float hp = length(p) - atm_a.x;
     float od = 0.0;
-    for (int k = 0; k < 3; k++) {
-        float ht = 2.2 + float(k) * 1.6;
-        if (ht > hp) od += cloud_density(p + l * (ht - hp) / mu, 0.5);
+    for (int k = 0; k < 5; k++) {
+        float ht = 1.7 + float(k) * float(k) * 0.5;   // 1.7, 2.2, 3.7, 6.2, 9.7 km
+        if (ht > hp) od += cloud_density(p + l * (ht - hp) / mu, fp) * (0.7 + float(k) * 0.4);
     }
-    return exp(-od * 3.5);
+    return exp(-od * 2.6);
 }
 
 float ign(vec2 px) {

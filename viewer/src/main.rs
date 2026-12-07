@@ -11,6 +11,7 @@
 //!   [VIEWER_MAP_YAW/PITCH] [VIEWER_CAM_YAW/PITCH/DIST] [VIEWER_ADVANCE=seconds]
 //!   [VIEWER_NO_HELP=1] [VIEWER_THROTTLE=0..1] [VIEWER_STEP=1] [VIEWER_MENU=1]
 //!   [VIEWER_GLOBE_DEBUG=1] (prints level-of-detail statistics)
+//!   [VIEWER_INC=deg] [VIEWER_NU_OFFSET=deg] (orbit inclination / move along the orbit)
 //!   [VIEWER_CLOUDS=x] (cloud coverage multiplier; 0 = no clouds)
 
 mod assets;
@@ -189,7 +190,8 @@ impl App {
             let wet = b.ocean && b.terrain.as_ref().is_some_and(|m| m.sample_lod(rot.conjugate().rotate(p), 20_000.0).water_depth > 0.0);
             sun_err + if wet { 0.6 } else { 0.0 }
         };
-        let nu = (0..360).map(|k| (k as f64).to_radians()).min_by(|&a, &c| score(a).total_cmp(&score(c))).unwrap();
+        let nu = (0..360).map(|k| (k as f64).to_radians()).min_by(|&a, &c| score(a).total_cmp(&score(c))).unwrap()
+            + env_f64("VIEWER_NU_OFFSET").unwrap_or(0.0).to_radians();
         let (p, v) = elements(nu).to_state(b.mu);
         let (p, v) = (eq.rotate(p), eq.rotate(v));
         let mut vessel = new_vessel(id);
@@ -610,7 +612,7 @@ async fn main() {
             if std::env::var("VIEWER_LANDED").is_ok() {
                 app.teleport_landed(id);
             } else {
-                app.teleport_orbit(id, env_f64("VIEWER_ALT"), 28.0);
+                app.teleport_orbit(id, env_f64("VIEWER_ALT"), env_f64("VIEWER_INC").unwrap_or(28.0));
             }
         }
     if let Some(th) = env_f64("VIEWER_THROTTLE") {
