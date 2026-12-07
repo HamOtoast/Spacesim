@@ -299,6 +299,8 @@ uniform mat4 Model;
 uniform mat4 Projection;
 void main() {
     gl_Position = Projection * Model * vec4(position, 1.0);
+    // logarithmic depth, shared with the terrain (globe.rs LOG_DEPTH_K)
+    gl_Position.z = (log2(max(1e-6, 1.0 + gl_Position.w)) * 0.060206 - 1.0) * gl_Position.w;
     uv = texcoord;
     color = color0 / 255.0;
     vnormal = normal.xyz;

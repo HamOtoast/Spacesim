@@ -232,7 +232,7 @@ pub fn draw_help() {
         ", .  time warp       M  map view       Tab  map focus (ship / bodies)",
         "Right-drag  orbit camera      Wheel  zoom      [ ]  pick body",
         "Enter  teleport to orbit around picked body     L  teleport landed on it",
-        "H  hide help     Esc  quit",
+        "H  hide help     Esc  menu (pick a body + orbit height, land, quit)",
     ];
     let w = fs * 37.0;
     let x = (screen_width() - w) * 0.5;

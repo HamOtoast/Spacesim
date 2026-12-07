@@ -159,7 +159,6 @@ COLOR = [
     ("venus_surface_color", "8k_venus_surface.jpg", 2048),
     ("earth_color", "8k_earth_daymap.jpg", 4096),
     ("earth_night", "8k_earth_nightmap.jpg", 4096),
-    ("earth_clouds", "8k_earth_clouds.jpg", 4096),
     ("moon_color", "8k_moon.jpg", 4096),
     ("mars_color", "8k_mars.jpg", 4096),
     ("jupiter_color", "8k_jupiter.jpg", 4096),

@@ -2,17 +2,21 @@
 //! real solar system (elevation, imagery and atmospheres from real data).
 //!
 //! Run from the repository root:   cargo run --release -p viewer
-//! (real data lives in `assets/`; `python3 tools/fetch_assets.py` rebuilds it)
+//! (real data lives in `assets/`; `python3 tools/fetch_assets.py` rebuilds it,
+//! and `cargo run --release -p earthdata` builds the 500 m Earth pyramid)
 //!
 //! Screenshot mode (for testing without a display):
 //!   VIEWER_SCREENSHOT=out.png  [VIEWER_FRAMES=n]  [VIEWER_TARGET=Mars] [VIEWER_LANDED=1]
 //!   [VIEWER_ALT=m] [VIEWER_MAP=1] [VIEWER_FOCUS=Earth] [VIEWER_MAP_DIST=m]
 //!   [VIEWER_MAP_YAW/PITCH] [VIEWER_CAM_YAW/PITCH/DIST] [VIEWER_ADVANCE=seconds]
-//!   [VIEWER_NO_HELP=1] [VIEWER_THROTTLE=0..1] [VIEWER_STEP=1]
+//!   [VIEWER_NO_HELP=1] [VIEWER_THROTTLE=0..1] [VIEWER_STEP=1] [VIEWER_MENU=1]
+//!   [VIEWER_GLOBE_DEBUG=1] (prints level-of-detail statistics)
 
 mod assets;
+mod globe;
 mod hud;
 mod map;
+mod menu;
 mod render;
 mod ship;
 
@@ -132,6 +136,7 @@ struct App {
     targets: Vec<BodyId>,
     target_idx: usize,
     status: Option<String>,
+    menu: menu::Menu,
 }
 
 impl App {
@@ -159,7 +164,8 @@ impl App {
         let t = self.universe.time;
         let sys = self.sys();
         let b = sys.body(id);
-        let alt = alt.unwrap_or_else(|| safe_orbit_altitude(sys, id));
+        let floor = b.max_surface_height().max(0.0) + 1_000.0;
+        let alt = alt.unwrap_or_else(|| safe_orbit_altitude(sys, id)).max(floor);
         let r = b.radius + alt;
         let eq = b.rotation.equator_frame();
         let (bp, _) = sys.state_relative(id, StarSystem::ROOT, t);
@@ -178,7 +184,7 @@ impl App {
         let score = |nu: f64| {
             let p = eq.rotate(elements(nu).to_state(b.mu).0).normalize();
             let sun_err = (p.dot(sun).clamp(-1.0, 1.0).acos() - 45f64.to_radians()).abs();
-            let wet = b.ocean && b.terrain.as_ref().is_some_and(|m| m.sample_dir(rot.conjugate().rotate(p)) < 0.0);
+            let wet = b.ocean && b.terrain.as_ref().is_some_and(|m| m.sample_lod(rot.conjugate().rotate(p), 20_000.0).water_depth > 0.0);
             sun_err + if wet { 0.6 } else { 0.0 }
         };
         let nu = (0..360).map(|k| (k as f64).to_radians()).min_by(|&a, &c| score(a).total_cmp(&score(c))).unwrap();
@@ -236,7 +242,7 @@ impl App {
         };
         let score = |lat: f64, lon: f64| {
             let d = dir(lat, lon);
-            let wet = b.ocean && b.terrain.as_ref().is_some_and(|m| m.sample_dir(d) < 0.0);
+            let wet = b.ocean && b.terrain.as_ref().is_some_and(|m| m.sample_lod(d, 20_000.0).water_depth > 0.0);
             (d.dot(sun_bf).clamp(-1.0, 1.0).acos() - 40f64.to_radians()).abs() + if wet { 1.0 } else { 0.0 }
         };
         let (lat, lon, site) = match named.filter(|&(la, lo, _)| dir(la, lo).dot(sun_bf) > 0.35) {
@@ -431,9 +437,10 @@ impl App {
         (cam, View::looking(focus - cam, DVec3::Z, 50f32.to_radians()))
     }
 
-    /// Sky colour, star visibility and "daylight amount" at the camera.
-    fn sky(&self, cam: DVec3) -> (Color, f32, f32) {
-        let space = (Color::new(0.0, 0.0, 0.003, 1.0), 1.0, 0.0);
+    /// Sky colours, star visibility and daylight at the camera.
+    fn sky(&self, cam: DVec3) -> render::Sky {
+        let up = cam.normalize();
+        let space = render::Sky { zenith: Color::new(0.0, 0.0, 0.003, 1.0), horizon: Color::new(0.0, 0.0, 0.003, 1.0), up, stars: 1.0, daylight: 0.0, glow: 0.0 };
         let sys = self.sys();
         let v = self.vessel();
         let b = sys.body(v.frame);
@@ -445,19 +452,26 @@ impl App {
         let p = atmo.sample(alt).pressure;
         let thick = 1.0 - (-p / 8_000.0).exp();
         let (bp, _) = sys.state_relative(StarSystem::ROOT, v.frame, self.universe.time);
-        let sun_elev = cam.normalize().dot((bp - cam).normalize());
+        let sun_elev = up.dot((bp - cam).normalize());
         let day = smoothstep(-0.12, 0.12, sun_elev);
         let sunset = smoothstep(-0.12, 0.0, sun_elev) * smoothstep(0.3, 0.02, sun_elev);
         let c = atmo.color;
         let k = (thick * day) as f32;
         let s = (sunset * thick) as f32;
-        let tint = Color::new(
-            (c[0] * k * 0.75 + s * 0.55).min(1.0),
-            (c[1] * k * 0.75 + s * 0.25).min(1.0),
-            (c[2] * k * 0.75 + s * 0.08).min(1.0),
+        let zenith = Color::new(
+            (c[0] * k * 0.62 + s * 0.25).min(1.0),
+            (c[1] * k * 0.62 + s * 0.12).min(1.0),
+            (c[2] * k * 0.62 + s * 0.06).min(1.0),
             1.0,
         );
-        (tint, (1.0 - (thick * day * 1.6).min(0.98)) as f32, k)
+        let h = globe::haze_color(c);
+        let horizon = Color::new(
+            (h[0] * k + s * 0.75).min(1.0),
+            (h[1] * k + s * 0.38).min(1.0),
+            (h[2] * k + s * 0.15).min(1.0),
+            1.0,
+        );
+        render::Sky { zenith, horizon, up, stars: (1.0 - (thick * day * 1.6).min(0.98)) as f32, daylight: k, glow: (thick * day.max(sunset)) as f32 }
     }
 
     fn sun_occluded(&self, from: DVec3) -> bool {
@@ -589,7 +603,11 @@ async fn main() {
         target_idx: targets.iter().position(|&b| b == earth).unwrap_or(0),
         targets,
         status: None,
+        menu: menu::Menu::new(0),
     };
+    app.menu = menu::Menu::new(app.target_idx);
+    let mut globes = globe::Globes::new(dir.as_deref());
+    let earth_pyramid = dir.as_ref().is_some_and(|d| d.join("earth/pyramid.txt").exists());
     // Apollo 11 parking orbit: 185 km, 32.5°
     app.teleport_orbit(earth, Some(185_000.0), 32.5);
 
@@ -623,14 +641,17 @@ async fn main() {
         app.map_cam.pitch = env_f64("VIEWER_MAP_PITCH").unwrap_or(app.map_cam.pitch);
     }
 
+    app.menu.open = std::env::var("VIEWER_MENU").is_ok();
     let mut frame = 0u32;
     loop {
         if is_key_pressed(KeyCode::Escape) {
-            break;
+            app.menu.open = !app.menu.open;
         }
-        app.input();
+        if !app.menu.open {
+            app.input();
+        }
         app.universe.warp = WARPS[app.warp_idx];
-        if screenshot.is_none() || std::env::var("VIEWER_STEP").is_ok() {
+        if !app.menu.open && (screenshot.is_none() || std::env::var("VIEWER_STEP").is_ok()) {
             app.universe.advance(get_frame_time().min(0.1) as f64);
         }
         if app.universe.crafts[SHIP].destroyed {
@@ -646,14 +667,33 @@ async fn main() {
         }
 
         let (cam, view) = if app.map_mode { app.map_view() } else { app.chase_view() };
-        let (sky_tint, star_b, daylight) = if app.map_mode { (Color::new(0.0, 0.0, 0.003, 1.0), 0.8, 0.0) } else { app.sky(cam) };
-        let info = renderer.draw_scaled(&app.universe.systems[0], frame_body, cam, t, &view, sky_tint, star_b);
+        let mut sky = app.sky(cam);
+        if app.map_mode {
+            sky = render::Sky { zenith: Color::new(0.0, 0.0, 0.003, 1.0), horizon: Color::new(0.0, 0.0, 0.003, 1.0), up: cam.normalize(), stars: 0.8, daylight: 0.0, glow: 0.0 };
+        }
+        let (sky_tint, daylight) = (sky.zenith, sky.daylight);
+        let info = renderer.draw_scaled(&app.universe.systems[0], frame_body, cam, t, &view, &sky);
 
-        // pass B: true scale (local terrain + the ship)
+        // pass B: true scale (LOD globe of the nearest solid body + the ship)
         Renderer::clear_depth();
-        let far = info.patch_far.unwrap_or(0.0).max(((ship_pos - cam).length() * 3.0) as f32 + 1_000.0);
-        set_camera(&Renderer::true_scale_camera(&view, far));
-        renderer.draw_patch(&app.universe.systems[0], frame_body, cam, t);
+        globes.release_except(info.globe);
+        if let Some(gid) = info.globe {
+            let sys = &app.universe.systems[0];
+            let pos = sys.positions_relative_to(frame_body, t);
+            let rel = pos[gid.0] - cam;
+            let sun = (pos[0] - pos[gid.0]).normalize();
+            let b = sys.body(gid);
+            // only another body can eclipse the globe; its own night side is shading
+            let eclipse = sys.bodies.iter().enumerate().skip(1).any(|(i, ob)| {
+                i != gid.0 && {
+                    let c = pos[i] - pos[gid.0];
+                    let tc = c.dot(sun);
+                    tc > 0.0 && (c - sun * tc).length() < ob.radius && tc < (pos[0] - pos[gid.0]).length()
+                }
+            });
+            globes.draw(gid, b, rel, b.rotation.orientation(t), sun, if eclipse { 0.15 } else { 1.0 }, &view);
+        }
+        set_camera(&Renderer::true_scale_camera(&view));
         if !app.universe.crafts[SHIP].destroyed {
             let (sun_pos, _) = app.sys().state_relative(StarSystem::ROOT, frame_body, t);
             let sun_dir = (sun_pos - ship_pos).normalize();
@@ -681,6 +721,36 @@ async fn main() {
         }
         if !renderer.have_real_data {
             draw_text("assets/ missing - run: python3 tools/fetch_assets.py", 14.0, screen_height() - 30.0, 18.0, ORANGE);
+        }
+        if info.globe.is_some_and(|g| app.sys().body(g).name == "Earth") {
+            let note = if earth_pyramid {
+                "Imagery: Sentinel-2 cloudless - s2maps.eu by EOX (modified Copernicus Sentinel data 2016/17) | Elevation: NOAA ETOPO 2022"
+            } else {
+                "Low-res Earth: run  cargo run --release -p earthdata  for 500 m imagery"
+            };
+            let w = measure_text(note, None, 14, 1.0).width;
+            draw_text(note, screen_width() - w - 10.0, screen_height() - 8.0, 14.0, Color::new(1.0, 1.0, 1.0, 0.45));
+        }
+
+        // Esc menu
+        let names: Vec<String> = app.targets.iter().map(|&id| app.sys().body(id).name.clone()).collect();
+        let solid: Vec<bool> = app.targets.iter().map(|&id| app.sys().body(id).crush_altitude.is_none()).collect();
+        let ids = app.targets.clone();
+        let suggest: Vec<f64> = ids.iter().map(|&id| safe_orbit_altitude(app.sys(), id)).collect();
+        match app.menu.draw(&names, &ids, &solid, |i| suggest[i]) {
+            menu::MenuAction::Orbit { body, altitude, inclination } => {
+                app.target_idx = ids.iter().position(|&b| b == body).unwrap_or(0);
+                app.teleport_orbit(body, Some(altitude), inclination);
+                app.menu.open = false;
+            }
+            menu::MenuAction::Land(body) => {
+                app.target_idx = ids.iter().position(|&b| b == body).unwrap_or(0);
+                app.teleport_landed(body);
+                app.menu.open = false;
+            }
+            menu::MenuAction::Resume => app.menu.open = false,
+            menu::MenuAction::Quit => break,
+            menu::MenuAction::None => {}
         }
         draw_text(format!("{} fps", get_fps()), screen_width() - 70.0, 20.0, 16.0, Color::new(1.0, 1.0, 1.0, 0.35));
 

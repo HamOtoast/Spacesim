@@ -1,0 +1,10 @@
+[package]
+name = "earthdata"
+version = "0.1.0"
+edition = "2024"
+description = "Builds the 500 m Earth imagery / 1 km elevation pyramid in assets/earth (one-time download)"
+
+[dependencies]
+space_physics = { path = "../.." }
+image = { version = "0.24", default-features = false, features = ["jpeg"] }
+ureq = { version = "2", default-features = false, features = ["tls", "native-certs", "proxy-from-env"] }

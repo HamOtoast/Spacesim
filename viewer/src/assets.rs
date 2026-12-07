@@ -2,7 +2,7 @@
 
 use macroquad::prelude::*;
 use space_physics::system::CelestialBody;
-use space_physics::terrain::HeightMap;
+use space_physics::terrain::Terrain;
 use std::path::{Path, PathBuf};
 
 /// Visual exaggeration of slopes for lighting only (geometry stays real).
@@ -20,7 +20,7 @@ pub fn asset_dir() -> Option<PathBuf> {
         let mut d: Option<&Path> = Some(&start);
         while let Some(dir) = d {
             let cand = dir.join("assets");
-            if cand.join("earth.hmap").exists() || cand.join("earth_color.jpg").exists() {
+            if cand.join("earth.hmap").exists() || cand.join("earth_color.jpg").exists() || cand.join("earth/pyramid.txt").exists() {
                 return Some(cand);
             }
             d = dir.parent();
@@ -70,19 +70,31 @@ pub fn procedural(body: &CelestialBody, seed: u32) -> Texture2D {
     tex
 }
 
-/// Normal map: R = east slope, G = north slope, mapped from [-2, 2] to [0, 255].
-pub fn normal_map(map: &HeightMap, radius: f64) -> Texture2D {
-    let (w, h) = (map.width, map.height);
-    let mut px = vec![0u8; w * h * 4];
-    let d_north = radius * std::f64::consts::PI / h as f64;
+/// Normal map for the far-away (scaled-space) sphere: R = east slope,
+/// G = north slope, mapped from [-2, 2] to [0, 255]. 1024 × 512.
+pub fn normal_map(t: &Terrain, radius: f64) -> Option<Texture2D> {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    let (w, h) = (1024usize, 512usize);
+    let d_north = radius * PI / h as f64;
+    let mut heights = vec![0.0f64; w * h];
     for j in 0..h {
-        let lat = std::f64::consts::FRAC_PI_2 - (j as f64 + 0.5) / h as f64 * std::f64::consts::PI;
-        let d_east = (radius * lat.cos() * std::f64::consts::TAU / w as f64).max(d_north * 0.05);
+        let lat = FRAC_PI_2 - (j as f64 + 0.5) / h as f64 * PI;
+        for i in 0..w {
+            let lon = (i as f64 + 0.5) / w as f64 * TAU;
+            let d = space_physics::DVec3::new(lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin());
+            heights[j * w + i] = t.sample_lod(d, d_north).height;
+        }
+    }
+    let texel = |i: usize, j: usize| heights[j * w + i];
+    let mut px = vec![0u8; w * h * 4];
+    for j in 0..h {
+        let lat = FRAC_PI_2 - (j as f64 + 0.5) / h as f64 * PI;
+        let d_east = (radius * lat.cos() * TAU / w as f64).max(d_north * 0.05);
         let (jn, js) = (j.saturating_sub(1), (j + 1).min(h - 1));
         for i in 0..w {
             let (ie, iw) = ((i + 1) % w, (i + w - 1) % w);
-            let se = (map.texel(ie, j) - map.texel(iw, j)) / (2.0 * d_east);
-            let sn = (map.texel(i, jn) - map.texel(i, js)) / ((js - jn).max(1) as f64 * d_north);
+            let se = (texel(ie, j) - texel(iw, j)) / (2.0 * d_east);
+            let sn = (texel(i, jn) - texel(i, js)) / ((js - jn).max(1) as f64 * d_north);
             let enc = |s: f64| ((s * RELIEF_SHADING / 4.0 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
             let o = (j * w + i) * 4;
             px[o] = enc(se);
@@ -93,5 +105,5 @@ pub fn normal_map(map: &HeightMap, radius: f64) -> Texture2D {
     }
     let tex = Texture2D::from_rgba8(w as u16, h as u16, &px);
     tex.set_filter(FilterMode::Linear);
-    tex
+    Some(tex)
 }

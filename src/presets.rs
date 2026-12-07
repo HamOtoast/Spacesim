@@ -18,7 +18,7 @@ use crate::frames::GalacticPos;
 use crate::math::DVec3;
 use crate::orbit::OrbitalElements;
 use crate::system::{BodyId, CelestialBody, StarSystem};
-use crate::terrain::HeightMap;
+use crate::terrain::{HeightMap, Terrain};
 use crate::time::UniversalTime;
 use std::path::Path;
 use std::sync::Arc;
@@ -223,18 +223,37 @@ pub mod atmospheres {
 
 /// The real solar system with smooth (sphere) surfaces.
 pub fn sol_system() -> StarSystem {
-    build_sol(&|_| None)
+    build_sol(&|_, _| None)
 }
 
 /// The real solar system with elevation from `<dir>/<body>.hmap` where present.
 pub fn sol_system_with_terrain(dir: impl AsRef<Path>) -> StarSystem {
     let dir = dir.as_ref().to_path_buf();
-    build_sol(&move |name: &str| HeightMap::load(dir.join(format!("{}.hmap", name.to_lowercase()))).ok().map(Arc::new))
+    build_sol(&move |name: &str, radius: f64| {
+        let lname = name.to_lowercase();
+        // tiled high-resolution pyramid (Earth: `cargo run --release -p earthdata`)
+        let pyramid = dir.join(&lname);
+        if pyramid.join("pyramid.txt").exists() {
+            match Terrain::open_pyramid(&pyramid, radius) {
+                Ok(t) => return Some(Arc::new(t)),
+                Err(e) => eprintln!("{}: {e}", pyramid.display()),
+            }
+        }
+        let ocean = name == "Earth";
+        let floor = match name {
+            "Earth" => 0.006,
+            "Mars" => 0.05,
+            _ => 0.07,
+        };
+        HeightMap::load(dir.join(format!("{lname}.hmap"))).ok().map(|m| Arc::new(Terrain::from_grid(m, radius, ocean).with_detail_floor(floor)))
+    })
 }
 
-fn build_sol(terrain: &dyn Fn(&str) -> Option<Arc<HeightMap>>) -> StarSystem {
+type TerrainLoader<'a> = &'a dyn Fn(&str, f64) -> Option<Arc<Terrain>>;
+
+fn build_sol(terrain: TerrainLoader) -> StarSystem {
     let epoch = UniversalTime::EPOCH;
-    let with_terrain = |b: CelestialBody| match terrain(&b.name) {
+    let with_terrain = |b: CelestialBody| match terrain(&b.name, b.radius) {
         Some(t) => b.with_terrain(t),
         None => b,
     };

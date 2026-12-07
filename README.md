@@ -4,7 +4,7 @@ The physics core for a spaceflight game with interplanetary and interstellar tra
 It is written in pure Rust, uses `f64` everywhere, has no dependencies and works with any engine.
 
 ```bash
-cargo test --release                       # 36 unit + 7 end-to-end / real-data tests
+cargo test --release                       # 39 unit + 7 end-to-end / real-data tests
 cargo run --release --example launch       # launch → orbit, with a burn under time warp
 ```
 
@@ -33,7 +33,8 @@ orbits the ship.
 | `[` / `]` | choose a body |
 | Enter | teleport into a low orbit around that body (for testing) |
 | L | teleport to a sunlit landing site on it (Kennedy, Tranquility Base and Gale crater when in daylight) |
-| H, Esc | help, quit |
+| Esc | menu: pick any body from a dropdown, type an orbit height and inclination, *Go to orbit*, *Land*, or quit |
+| H | help |
 
 | | |
 |---|---|
@@ -64,13 +65,15 @@ Everything in `presets::sol_system()` is real data at the J2000 epoch:
   Gas giants have no surface: their altitude is measured from the 1-bar level, and the probe is crushed
   150 km below it. Tests check the tables against published values, such as Venus at 1 bar near 50 km and Titan's 5.4 kg/m³ surface density.
 - **Elevation** (used by both the physics and the renderer):
-  - Earth: NOAA ETOPO1, with the ocean as the surface
+  - Earth: NOAA ETOPO 2022 at 30″ (≈0.9 km) once you have built the local Earth dataset (below),
+    otherwise ETOPO1 at 2048×1024. The ocean is the surface; lakes and dry basins keep their real heights
   - Moon: LRO LOLA
   - Mars: MGS MOLA
 
   Landing, crashing and impact prediction all use the real terrain height.
-- **Imagery:** Solar System Scope textures (CC BY 4.0, based on NASA data). On Earth these include the
-  day map, clouds and night lights, plus the Milky Way sky in galactic coordinates.
+- **Imagery:** Solar System Scope textures (CC BY 4.0, based on NASA data) for every body, plus Earth's
+  night lights and the Milky Way sky in galactic coordinates. There are no clouds. With the local Earth
+  dataset, Earth uses cloud-free Sentinel-2 imagery at 463 m per pixel.
 
 `assets/` already holds the converted data, about 26 MB at 2048×1024 elevation.
 To rebuild it from the original sources:
@@ -82,14 +85,43 @@ python3 tools/fetch_assets.py
 The Venus (Magellan) and Mercury (MESSENGER) elevation maps are on the USGS server, which refused
 automated downloads when this was built. The script will add them if it can reach that server.
 
+#### 500 m Earth (built once, no streaming)
+
+```bash
+cargo run --release -p earthdata       # ≈1 hour; downloads ≈1.2 GB once, writes ≈1 GB to assets/earth/
+```
+
+This builds a tile pyramid in `assets/earth/` (git-ignored) that the viewer and the physics read from
+local disk; nothing is streamed while you play.
+
+- **Elevation:** 43200×21600 (30″, ≈0.9 km), 7 levels, from NOAA ETOPO 2022 (public domain). Lakes,
+  inland seas and the ocean are found by flood fill, so the Caspian, the Great Lakes and the Dead Sea
+  keep their real levels. Ocean depth is stored only down to 400 m, which is all the shading needs.
+- **Imagery:** 86400×43200 (463 m per pixel), 8 levels of 675 px JPEG tiles, from
+  *Sentinel-2 cloudless - https://s2maps.eu by EOX IT Services GmbH (Contains modified Copernicus
+  Sentinel data 2016 & 2017)*, CC BY 4.0. Open ocean tiles are left out and drawn by the shader.
+
+Downloads are cached in `target/earth_cache/`, so an interrupted build picks up where it stopped.
+The viewer shows the attribution while the dataset is in use.
+
 ### How it renders
 
 Positions are made camera-relative in `f64` before anything becomes `f32`. Each frame has two passes:
 
 1. **Scaled space:** every planet has an exact direction and apparent size, but its depth is compressed
    logarithmically. This lets one depth buffer hold a ship 30 m away and a planet 1.4 billion km away.
-2. The depth buffer is cleared, then the **true-scale** pass draws the ship and, when you are low, a
-   polar-grid patch of real terrain under the camera with distance-based haze.
+2. The depth buffer is cleared, then the **true-scale** pass draws the ship and the nearest solid body
+   as a **level-of-detail globe** with a logarithmic depth buffer, so the ship 10 m away and the horizon
+   3000 km away share one depth buffer without z-fighting.
+
+The globe is a quadtree on a cube sphere, from a few patches for the whole planet down to about 1 m
+vertex spacing (21 levels). A patch splits when its vertices would be more than 7 px apart on screen, so
+the detail is the same at every distance. Patches are built on worker threads with `f64` positions
+stored relative to the patch centre, and have skirts so no cracks show between levels. Below the data
+resolution, terrain gets fractal detail that scales with the real slope, and the same height function
+is used by the physics, so what you see is what you land on. The fragment shader adds a tiling detail
+texture, sun glint and depth colour on water, city lights at night, and aerial perspective from the
+real scale height of each atmosphere.
 
 ## KSP problems and how this core fixes them
 

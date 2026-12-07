@@ -15,10 +15,15 @@ fn real_elevations() {
     let sys = presets::sol_system_with_terrain(dir);
     let h = |name: &str, lat: f64, lon: f64| {
         let b = sys.body(sys.find(name).unwrap());
-        b.terrain.as_ref().unwrap().sample(lat.to_radians(), lon.to_radians())
+        b.terrain.as_ref().unwrap().base_height(lat.to_radians(), lon.to_radians())
     };
     let everest = h("Earth", 27.988, 86.925);
-    let trench = h("Earth", 11.35, 142.2);
+    let ll = |lat: f64, lon: f64| {
+        let (lat, lon) = (f64::to_radians(lat), f64::to_radians(lon));
+        space_physics::DVec3::new(lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin())
+    };
+    let earth_t = sys.body(sys.find("Earth").unwrap()).terrain.clone().unwrap();
+    let trench = -earth_t.water_depth(ll(11.35, 142.2));
     let olympus = h("Mars", 18.65, 226.2);
     let hellas = h("Mars", -42.4, 70.5);
     let tycho_rim = h("Moon", -43.3, -11.2);

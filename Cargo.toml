@@ -4,9 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+miniz_oxide = "0.8"
 
 [workspace]
-members = [".", "viewer"]
+members = [".", "viewer", "tools/earthdata"]
 
 # Keep debug builds usable for a real-time app: optimize dependencies.
 [profile.dev.package."*"]

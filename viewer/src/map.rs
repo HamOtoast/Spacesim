@@ -68,7 +68,9 @@ impl Predictor {
             let el = OrbitalElements::from_state(body.mu, state.position, state.velocity);
             let bound = el.eccentricity < 1.0 && el.apoapsis() < body.soi_radius;
             let duration = if bound {
-                (el.period(body.mu) * 1.02).min(2.0 * 365.25 * 86_400.0)
+                // exactly one revolution: more would retrace (and, with J2 and
+                // the Moon's pull, draw a second, slightly shifted line)
+                el.period(body.mu).min(2.0 * 365.25 * 86_400.0)
             } else {
                 // escaping: follow it long enough to see where it goes
                 (state.position.length() / state.velocity.length().max(1.0) * 6.0).clamp(86_400.0, 400.0 * 86_400.0)
@@ -150,6 +152,30 @@ pub fn fmt_dist(m: f64) -> String {
     }
 }
 
+/// Screen-space label placement: a label is skipped when it would overlap
+/// one placed earlier (earlier = more important).
+struct Labels {
+    placed: Vec<Rect>,
+    fs: f32,
+}
+
+impl Labels {
+    fn put(&mut self, text: &str, x: f32, y: f32, color: Color) -> bool {
+        let m = measure_text(text, None, self.fs as u16, 1.0);
+        let r = Rect::new(x - 2.0, y - m.offset_y - 2.0, m.width + 4.0, m.height + 4.0);
+        if self.placed.iter().any(|p| p.overlaps(&r)) {
+            return false;
+        }
+        self.placed.push(r);
+        draw_text(text, x, y, self.fs, color);
+        true
+    }
+    /// Reserve an icon's area without text.
+    fn block(&mut self, x: f32, y: f32, r: f32) {
+        self.placed.push(Rect::new(x - r, y - r, 2.0 * r, 2.0 * r));
+    }
+}
+
 pub struct ShipInfo {
     pub frame: BodyId,
     pub position: DVec3,
@@ -197,6 +223,17 @@ pub fn draw_overlay(sys: &StarSystem, frame: BodyId, cam: DVec3, view: &View, t:
         }
     }
 
+    let mut labels = Labels { placed: Vec::new(), fs };
+    // the ship first: its label wins any overlap
+    let sp = ship.position + body_pos[ship.frame.0] - cam;
+    let ship_screen = view.project(sp);
+    if let Some(s) = ship_screen {
+        let col = Color::new(1.0, 0.75, 0.3, 1.0);
+        draw_triangle_lines(vec2(s.x, s.y - 7.0), vec2(s.x - 6.0, s.y + 5.0), vec2(s.x + 6.0, s.y + 5.0), 2.0, col);
+        labels.block(s.x, s.y, 7.0);
+        labels.put("Apollo CSM", s.x + 9.0, s.y + 4.0, col);
+    }
+
     // apsides of the osculating orbit around the ship's frame body
     let fb = sys.body(ship.frame);
     let el = OrbitalElements::from_state(fb.mu, ship.position, ship.velocity);
@@ -209,11 +246,19 @@ pub fn draw_overlay(sys: &StarSystem, frame: BodyId, cam: DVec3, view: &View, t:
         if el.eccentricity < 1.0 {
             marks.push(("Ap", -pe_dir * el.apoapsis(), el.apoapsis() - fb.radius));
         }
+        // only when the orbit is big enough on screen for the markers to mean something
+        let orbit_px = match (view.project(center + pe_dir * el.periapsis()), view.project(center - pe_dir * el.periapsis().max(el.semi_major_axis.abs()))) {
+            (Some(a), Some(b)) => a.distance(b),
+            _ => f32::INFINITY,
+        };
         for (name, p, alt) in marks {
+            if orbit_px < 60.0 {
+                break;
+            }
             if let Some(s) = view.project(center + p) {
                 let col = Color::new(0.4, 0.8, 1.0, 1.0);
                 draw_poly(s.x, s.y, 4, 5.0, 45.0, col);
-                draw_text(format!("{name} {}", fmt_dist(alt)), s.x + 8.0, s.y + 4.0, fs, col);
+                labels.put(&format!("{name} {}", fmt_dist(alt)), s.x + 8.0, s.y + 4.0, col);
             }
         }
     }
@@ -237,14 +282,7 @@ pub fn draw_overlay(sys: &StarSystem, frame: BodyId, cam: DVec3, view: &View, t:
         }
         let focused = focus == Focus::Body(BodyId(i));
         let label_col = if focused { Color::new(1.0, 1.0, 0.6, 1.0) } else { Color::new(0.85, 0.9, 1.0, 0.85) };
-        draw_text(&b.name, s.x + ang_px.max(4.0) + 4.0, s.y - 4.0, fs, label_col);
+        labels.put(&b.name, s.x + ang_px.max(4.0) + 4.0, s.y - 4.0, label_col);
     }
 
-    // the ship
-    let sp = ship.position + body_pos[ship.frame.0] - cam;
-    if let Some(s) = view.project(sp) {
-        let col = Color::new(1.0, 0.75, 0.3, 1.0);
-        draw_triangle_lines(vec2(s.x, s.y - 7.0), vec2(s.x - 6.0, s.y + 5.0), vec2(s.x + 6.0, s.y + 5.0), 2.0, col);
-        draw_text("Apollo CSM", s.x + 9.0, s.y + 4.0, fs, col);
-    }
 }

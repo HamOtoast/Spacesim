@@ -14,7 +14,7 @@ use crate::aero::Atmosphere;
 use crate::frames::GalacticPos;
 use crate::math::{DQuat, DVec3};
 use crate::orbit::{laplace_soi, propagate_kepler, OrbitalElements};
-use crate::terrain::HeightMap;
+use crate::terrain::Terrain;
 use crate::time::UniversalTime;
 use std::f64::consts::TAU;
 use std::sync::Arc;
@@ -120,8 +120,8 @@ pub struct CelestialBody {
     /// Oblateness: second zonal harmonic and its reference radius.
     pub j2: f64,
     pub j2_radius: f64,
-    /// Real elevation data relative to `radius`.
-    pub terrain: Option<Arc<HeightMap>>,
+    /// Real elevation data (+ procedural detail) relative to `radius`.
+    pub terrain: Option<Arc<Terrain>>,
     /// Liquid ocean at height 0: the "ground" is the sea surface (splashdown).
     pub ocean: bool,
     /// Bodies without a solid surface (stars, gas giants): vessels are
@@ -178,7 +178,7 @@ impl CelestialBody {
         self.j2_radius = reference_radius;
         self
     }
-    pub fn with_terrain(mut self, map: Arc<HeightMap>) -> Self {
+    pub fn with_terrain(mut self, map: Arc<Terrain>) -> Self {
         self.terrain = Some(map);
         self
     }
@@ -201,8 +201,12 @@ impl CelestialBody {
         if let Some(c) = self.crush_altitude {
             return c;
         }
-        let h = self.terrain.as_ref().map_or(0.0, |m| m.sample_dir(dir));
-        if self.ocean { h.max(0.0) } else { h }
+        match &self.terrain {
+            // the terrain knows where the open sea is (lakes and dry land below
+            // sea level are not clamped)
+            Some(t) => t.sample_dir(dir),
+            None => 0.0,
+        }
     }
 
     /// Upper bound of `surface_height` (cheap rejection test).

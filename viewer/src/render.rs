@@ -10,8 +10,8 @@
 //!   apparent size are exact; only depth is compressed (monotonically, so
 //!   occlusion order is preserved).
 //! * depth clear
-//! * Pass B, true scale: the vessel and (when low) a high-resolution local
-//!   terrain patch of the body below, built from the real elevation data.
+//! * Pass B, true scale with logarithmic depth: the level-of-detail globe of
+//!   the nearest solid body (globe.rs) and the vessel.
 
 use crate::assets;
 use macroquad::miniquad::{BlendFactor, BlendState, BlendValue, Equation, PassAction};
@@ -146,12 +146,11 @@ varying highp vec3 vpos;
 uniform sampler2D Texture;
 uniform sampler2D normal_map;
 uniform sampler2D night_map;
-uniform sampler2D cloud_map;
 uniform vec3 sun_dir;
 uniform mat4 world_to_body;
 uniform vec3 atmo_color;
-uniform vec4 flags; // x: emissive, y: night lights, z: clouds, w: atmosphere strength
-uniform vec3 haze;  // x: 1 = distance-based haze (true-scale pass), y: extinction per metre, z: cloud visibility
+uniform vec4 flags; // x: emissive, y: night lights, z: unused, w: atmosphere strength
+uniform vec3 haze;  // x: 1 = distance-based haze, y: extinction per metre
 void main() {
     vec3 n = normalize(vnormal);
     float lon = atan(n.y, n.x);
@@ -180,16 +179,10 @@ void main() {
     vec3 h = normalize(sun_dir + v);
     c += vec3(1.0, 0.9, 0.75) * water * pow(max(dot(n, h), 0.0), 160.0) * 0.5 * step(0.0, geo);
 
-    float cloud = 0.0;
-    if (flags.z > 0.5) {
-        cloud = texture2D(cloud_map, tuv).r * (haze.x > 0.5 ? haze.z : 1.0);
-        float cl = max(geo, 0.0) * soft;
-        c = mix(c, vec3(0.006 + 1.05 * cl), cloud * 0.92);
-    }
     if (flags.y > 0.5) {
         float night = 1.0 - smoothstep(-0.12, 0.04, geo);
         vec3 lights = texture2D(night_map, tuv).rgb;
-        c += vec3(1.0, 0.78, 0.5) * lights * lights * 1.6 * night * (1.0 - cloud * 0.85);
+        c += vec3(1.0, 0.78, 0.5) * lights * lights * 1.6 * night;
     }
     // aerial perspective toward the limb on the day side
     float rim = pow(1.0 - max(dot(n, v), 0.0), 4.0);
@@ -230,14 +223,23 @@ varying highp vec3 vpos;
 uniform sampler2D Texture;
 uniform mat4 ecl_to_gal;
 uniform float brightness;
-uniform vec3 tint;
+uniform vec3 tint;     // zenith colour
+uniform vec3 horizon;  // horizon colour (= the terrain's haze colour)
+uniform vec3 up;       // local vertical at the camera
+uniform vec4 sun;      // xyz: direction to the sun, w: glow strength
 void main() {
-    vec3 g = normalize((ecl_to_gal * vec4(normalize(vpos), 0.0)).xyz);
+    vec3 d = normalize(vpos);
+    vec3 g = normalize((ecl_to_gal * vec4(d, 0.0)).xyz);
     float l = atan(g.y, g.x);
     float b = asin(clamp(g.z, -1.0, 1.0));
     vec2 tuv = vec2(fract(0.5 - l / 6.2831853), 0.5 - b / 3.1415927);
     vec3 c = texture2D(Texture, tuv).rgb;
-    gl_FragColor = vec4(tint + c * c * brightness, 1.0);
+    // sky gradient: bright horizon, deeper zenith, glow around the sun
+    float e = dot(d, up);
+    vec3 sky = mix(horizon, tint, smoothstep(-0.02, 0.45, e));
+    float sd = max(dot(d, sun.xyz), 0.0);
+    sky += horizon * (pow(sd, 6.0) * 0.35 + pow(sd, 60.0) * 0.6) * sun.w;
+    gl_FragColor = vec4(sky + c * c * brightness, 1.0);
 }"#;
 
 /// Saturn's rings: u = radial position, lit by the sun, shadowed by the planet.
@@ -282,7 +284,10 @@ impl SphereMesh {
                 let lon = u * TAU;
                 let d = DVec3::new(lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin());
                 // real elevation; the sea surface is the visible surface on Earth
-                let h = body.map_or(0.0, |b| if b.crush_altitude.is_some() { 0.0 } else { b.surface_height(d) });
+                let h = body.map_or(0.0, |b| match (&b.terrain, b.crush_altitude) {
+                    (Some(t), None) => t.sample_lod(d, b.radius * PI / nlat as f64).height,
+                    _ => 0.0,
+                });
                 dirs.push(d);
                 heights.push(h);
                 vertices.push(Vertex { position: Vec3::ZERO, uv: vec2(u as f32, v as f32), color: [255; 4], normal: Vec4::ZERO });
@@ -330,16 +335,21 @@ struct PlanetVis {
     _textures: Vec<Texture2D>,
 }
 
-/// High-resolution polar grid of real terrain centred under the camera.
-struct Patch {
-    rings: usize,
-    segs: usize,
-    mesh: Mesh,
+/// What the sky looks like from the camera.
+pub struct Sky {
+    pub zenith: Color,
+    pub horizon: Color,
+    pub up: DVec3,
+    pub stars: f32,
+    /// Daylight amount at the camera (for ambient light).
+    pub daylight: f32,
+    /// Strength of the glow around the sun (inside an atmosphere).
+    pub glow: f32,
 }
 
 pub struct FrameInfo {
-    /// Camera is low enough that pass B draws the local terrain.
-    pub patch_far: Option<f32>,
+    /// Body drawn in pass B as a level-of-detail globe instead of here.
+    pub globe: Option<BodyId>,
 }
 
 pub struct Renderer {
@@ -348,13 +358,11 @@ pub struct Renderer {
     sky_mat: Material,
     ring_mat: Material,
     sky: SphereMesh,
-    patch: Patch,
-    patch_body: Option<BodyId>,
     pub have_real_data: bool,
     _shared_textures: Vec<Texture2D>,
 }
 
-fn planet_material(normal: &Texture2D, night: &Texture2D, clouds: &Texture2D) -> Material {
+fn planet_material(normal: &Texture2D, night: &Texture2D) -> Material {
     let m = load_material(
         ShaderSource::Glsl { vertex: VERTEX, fragment: PLANET_FRAG },
         MaterialParams {
@@ -366,13 +374,12 @@ fn planet_material(normal: &Texture2D, night: &Texture2D, clouds: &Texture2D) ->
                 UniformDesc::new("flags", UniformType::Float4),
                 UniformDesc::new("haze", UniformType::Float3),
             ],
-            textures: vec!["normal_map".into(), "night_map".into(), "cloud_map".into()],
+            textures: vec!["normal_map".into(), "night_map".into()],
         },
     )
     .expect("planet shader");
     m.set_texture("normal_map", normal.clone());
     m.set_texture("night_map", night.clone());
-    m.set_texture("cloud_map", clouds.clone());
     m
 }
 
@@ -408,6 +415,9 @@ impl Renderer {
                     UniformDesc::new("ecl_to_gal", UniformType::Mat4),
                     UniformDesc::new("brightness", UniformType::Float1),
                     UniformDesc::new("tint", UniformType::Float3),
+                    UniformDesc::new("horizon", UniformType::Float3),
+                    UniformDesc::new("up", UniformType::Float3),
+                    UniformDesc::new("sun", UniformType::Float4),
                 ],
                 ..Default::default()
             },
@@ -448,13 +458,12 @@ impl Renderer {
             let color = load(&format!("{lname}_color.jpg"));
             have_real_data |= color.is_some();
             let texture = color.unwrap_or_else(|| assets::procedural(b, i as u32 + 7));
-            let normal = b.terrain.as_ref().map(|m| assets::normal_map(m, b.radius)).unwrap_or_else(|| flat_normal.clone());
+            let normal = b.terrain.as_ref().and_then(|t| assets::normal_map(t, b.radius)).unwrap_or_else(|| flat_normal.clone());
             let night = if lname == "earth" { load("earth_night.jpg") } else { None };
-            let clouds = if lname == "earth" { load("earth_clouds.jpg") } else { None };
             let flags = vec4(
                 if i == 0 { 1.0 } else { 0.0 },
                 if night.is_some() { 1.0 } else { 0.0 },
-                if clouds.is_some() { 1.0 } else { 0.0 },
+                0.0,
                 match &b.atmosphere {
                     // thin atmospheres barely haze the limb
                     Some(a) => (a.surface_pressure / 5_000.0).clamp(0.15, 1.0) as f32,
@@ -463,11 +472,11 @@ impl Renderer {
             );
             // macroquad allows only 32 pipelines: bodies without their own
             // extra textures share one material (uniforms are per draw call)
-            let unique = b.terrain.is_some() || night.is_some() || clouds.is_some();
+            let unique = b.terrain.is_some() || night.is_some();
             let material = if unique {
-                planet_material(&normal, night.as_ref().unwrap_or(&black), clouds.as_ref().unwrap_or(&black))
+                planet_material(&normal, night.as_ref().unwrap_or(&black))
             } else {
-                shared.get_or_insert_with(|| planet_material(&flat_normal, &black, &black)).clone()
+                shared.get_or_insert_with(|| planet_material(&flat_normal, &black)).clone()
             };
             let (nlat, nlon) = if b.terrain.is_some() || b.radius > 2.0e7 { (160, 320) } else { (64, 128) };
             let sphere = SphereMesh::new(nlat, nlon, Some(b), Some(texture));
@@ -484,39 +493,43 @@ impl Renderer {
                 flags,
                 atmo_color,
                 ocean: b.ocean,
-                _textures: [Some(normal), night, clouds].into_iter().flatten().collect(),
+                _textures: [Some(normal), night].into_iter().flatten().collect(),
             });
         }
         let sky_tex = load("stars.jpg").unwrap_or_else(|| assets::solid(0.0, 0.0, 0.0));
         let sky = SphereMesh::new(32, 64, None, Some(sky_tex));
-        let patch = Patch::new(70, 128);
-        Self { planets, atmo_mat, sky_mat, ring_mat, sky, patch, patch_body: None, have_real_data, _shared_textures: vec![black, flat_normal] }
+        Self { planets, atmo_mat, sky_mat, ring_mat, sky, have_real_data, _shared_textures: vec![black, flat_normal] }
     }
 
     /// Pass A: sky and all bodies in scaled space, then unresolved dots and the
     /// sun. `cam` is the camera position relative to `frame`.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_scaled(&mut self, sys: &StarSystem, frame: BodyId, cam: DVec3, t: UniversalTime, view: &View, sky_tint: Color, star_brightness: f32) -> FrameInfo {
+    pub fn draw_scaled(&mut self, sys: &StarSystem, frame: BodyId, cam: DVec3, t: UniversalTime, view: &View, sky: &Sky) -> FrameInfo {
+        let (sky_tint, star_brightness) = (sky.zenith, sky.stars);
         clear_background(sky_tint);
         let body_pos = sys.positions_relative_to(frame, t);
         let rel = |id: BodyId| body_pos[id.0] - cam;
         let sun_rel = rel(StarSystem::ROOT);
 
-        // a body is "under" the camera when the camera is low over it
-        let mut patch_body = None;
-        for (i, b) in sys.bodies.iter().enumerate().skip(1) {
-            let d = rel(BodyId(i)).length();
-            if b.crush_altitude.is_none() && d - b.radius < (0.02 * b.radius).max(30_000.0) {
-                patch_body = Some(BodyId(i));
-            }
-        }
+        // the nearest body, if solid and not tiny on screen, becomes a LOD globe in pass B
+        let nearest = (1..sys.bodies.len())
+            .map(BodyId)
+            .min_by(|&a, &b| (rel(a).length() - sys.body(a).radius).total_cmp(&(rel(b).length() - sys.body(b).radius)));
+        let globe = nearest.filter(|&id| {
+            let b = sys.body(id);
+            b.crush_altitude.is_none() && (b.radius / rel(id).length()) as f32 * view.focal_px() > 24.0
+        });
 
         set_camera(&view.camera(0.2, 5000.0));
-        if star_brightness > 0.01 {
+        if star_brightness > 0.01 || sky.glow > 0.0 {
             self.sky.update(DVec3::ZERO, SKY_RADIUS as f64, 1.0, DQuat::IDENTITY, 255, false);
             self.sky_mat.set_uniform("ecl_to_gal", ecliptic_to_galactic());
             self.sky_mat.set_uniform("brightness", star_brightness);
             self.sky_mat.set_uniform("tint", vec3(sky_tint.r, sky_tint.g, sky_tint.b));
+            self.sky_mat.set_uniform("horizon", vec3(sky.horizon.r, sky.horizon.g, sky.horizon.b));
+            self.sky_mat.set_uniform("up", to_vec3(sky.up));
+            let sd = sun_rel.normalize();
+            self.sky_mat.set_uniform("sun", vec4(sd.x as f32, sd.y as f32, sd.z as f32, sky.glow));
             gl_use_material(&self.sky_mat);
             draw_mesh(&self.sky.mesh);
         }
@@ -530,7 +543,8 @@ impl Renderer {
             let d_vec = rel(p.id);
             let d = d_vec.length();
             let angular_px = (cb.radius / d) as f32 * view.focal_px();
-            if Some(p.id) == patch_body || d < cb.radius * 0.999 {
+            let globe_here = Some(p.id) == globe;
+            if d < cb.radius * 0.999 && !globe_here {
                 continue;
             }
             if angular_px < 1.2 {
@@ -544,14 +558,16 @@ impl Renderer {
             let rot = cb.rotation.orientation(t);
             let to_sun = (body_pos[0] - body_pos[p.id.0]).normalize_or_zero();
             let sun_body = rot.conjugate().rotate(to_sun);
-            p.sphere.update(center, cb.radius, k, rot, if p.ocean { 255 } else { 0 }, true);
-            p.material.set_uniform("sun_dir", to_vec3(sun_body));
-            p.material.set_uniform("world_to_body", world_to_local(rot));
-            p.material.set_uniform("atmo_color", p.atmo_color);
-            p.material.set_uniform("flags", p.flags);
-            p.material.set_uniform("haze", vec3(0.0, 0.0, 1.0));
-            gl_use_material(&p.material);
-            draw_mesh(&p.sphere.mesh);
+            if !globe_here {
+                p.sphere.update(center, cb.radius, k, rot, if p.ocean { 255 } else { 0 }, true);
+                p.material.set_uniform("sun_dir", to_vec3(sun_body));
+                p.material.set_uniform("world_to_body", world_to_local(rot));
+                p.material.set_uniform("atmo_color", p.atmo_color);
+                p.material.set_uniform("flags", p.flags);
+                p.material.set_uniform("haze", vec3(0.0, 0.0, 1.0));
+                gl_use_material(&p.material);
+                draw_mesh(&p.sphere.mesh);
+            }
 
             if let Some(rings) = &mut p.rings {
                 let ring_rot = rot;
@@ -621,17 +637,9 @@ impl Renderer {
                 draw_circle(p.x, p.y, core * 1.5, Color::new(1.0, 0.98, 0.9, 0.6));
                 draw_circle(p.x, p.y, core, WHITE);
             }
-            draw_rectangle(p.x - glow * 1.8, p.y - 0.75, glow * 3.6, 1.5, Color::new(1.0, 0.95, 0.85, 0.25));
         }
 
-        let patch_far = patch_body.map(|id| {
-            let b = sys.body(id);
-            let alt = (rel(id).length() - b.radius - b.max_surface_height().min(0.0)).max(10.0);
-            let horizon = (2.0 * b.radius * alt + alt * alt).sqrt();
-            (horizon * 1.6 + 20_000.0) as f32
-        });
-        self.patch_body = patch_body;
-        FrameInfo { patch_far }
+        FrameInfo { globe }
     }
 
     /// Clear only the depth buffer (between the scaled and true-scale passes).
@@ -644,38 +652,10 @@ impl Renderer {
         }
     }
 
-    /// Pass B camera (true scale, camera at origin).
-    pub fn true_scale_camera(view: &View, far: f32) -> Camera3D {
-        view.camera(0.25, far.max(2_000.0))
-    }
-
-    /// Draw the local terrain patch (pass B) under the camera.
-    pub fn draw_patch(&mut self, sys: &StarSystem, frame: BodyId, cam: DVec3, t: UniversalTime) {
-        let Some(id) = self.patch_body else { return };
-        let b = sys.body(id);
-        let body_pos = sys.positions_relative_to(frame, t);
-        let cam_rel_body = cam - body_pos[id.0];
-        let rot = b.rotation.orientation(t);
-        let to_sun = (body_pos[0] - body_pos[id.0]).normalize_or_zero();
-        let vis = &mut self.planets[id.0];
-        self.patch.update(b, rot, cam_rel_body, vis.ocean);
-        self.patch.mesh.texture = vis.sphere.mesh.texture.clone();
-        vis.material.set_uniform("sun_dir", to_vec3(rot.conjugate().rotate(to_sun)));
-        vis.material.set_uniform("world_to_body", world_to_local(rot));
-        vis.material.set_uniform("atmo_color", vis.atmo_color);
-        vis.material.set_uniform("flags", vis.flags);
-        // aerial perspective: ~60 km visual range at sea-level density on Earth
-        let alt = cam_rel_body.length() - b.radius;
-        let haze = b.atmosphere.as_ref().map_or(0.0, |a| {
-            let rho = a.sample(alt.max(a.bottom_altitude())).density;
-            (rho / 1.225) as f32 / 60_000.0
-        });
-        // the cloud map is a texture on the ground: only show it from high up
-        let clouds = ((alt - 8_000.0) / 30_000.0).clamp(0.0, 1.0) as f32;
-        vis.material.set_uniform("haze", vec3(1.0, haze, clouds));
-        gl_use_material(&vis.material);
-        draw_mesh(&self.patch.mesh);
-        gl_use_default_material();
+    /// Pass B camera (true scale, camera at origin; depth is logarithmic, so
+    /// near / far only matter for clipping).
+    pub fn true_scale_camera(view: &View) -> Camera3D {
+        view.camera(0.3, 1.0e10)
     }
 }
 
@@ -697,59 +677,4 @@ fn ring_mesh(tex: Texture2D) -> Mesh {
         }
     }
     Mesh { vertices, indices, texture: Some(tex) }
-}
-
-impl Patch {
-    fn new(rings: usize, segs: usize) -> Self {
-        let mut vertices = Vec::new();
-        let mut indices = Vec::new();
-        vertices.push(Vertex { position: Vec3::ZERO, uv: Vec2::ZERO, color: [255; 4], normal: Vec4::ZERO });
-        for _ in 0..rings {
-            for _ in 0..segs {
-                vertices.push(Vertex { position: Vec3::ZERO, uv: Vec2::ZERO, color: [255; 4], normal: Vec4::ZERO });
-            }
-        }
-        let idx = |r: usize, s: usize| (1 + r * segs + s % segs) as u16;
-        for s in 0..segs {
-            indices.extend_from_slice(&[0, idx(0, s), idx(0, s + 1)]);
-        }
-        for r in 0..rings - 1 {
-            for s in 0..segs {
-                let (a, b, c, d) = (idx(r, s), idx(r, s + 1), idx(r + 1, s), idx(r + 1, s + 1));
-                indices.extend_from_slice(&[a, c, b, b, c, d]);
-            }
-        }
-        Self { rings, segs, mesh: Mesh { vertices, indices, texture: None } }
-    }
-
-    fn update(&mut self, b: &CelestialBody, rot: DQuat, cam_rel_body: DVec3, ocean: bool) {
-        let c = rot.conjugate().rotate(cam_rel_body).normalize();
-        let alt = (cam_rel_body.length() - b.radius - b.surface_height(c)).max(2.0);
-        let horizon = (b.radius / (b.radius + alt)).acos().max(1e-6);
-        let theta_max = (horizon * 1.5 + 2_000.0 / b.radius).min(1.3);
-        let theta_min = (alt * 0.02).clamp(1.0, 200.0) / b.radius;
-        let e1 = c.any_orthonormal();
-        let e2 = c.cross(e1);
-        let alpha = if ocean { 255 } else { 0 };
-        let mut put = |i: usize, d: DVec3| {
-            let h = b.surface_height(d);
-            let p = rot.rotate(d * (b.radius + h)) - cam_rel_body;
-            let v = &mut self.mesh.vertices[i];
-            v.position = to_vec3(p);
-            v.normal = vec4(d.x as f32, d.y as f32, d.z as f32, 0.0);
-            v.color = [255, 255, 255, alpha];
-        };
-        put(0, c);
-        let ratio = (theta_max / theta_min).powf(1.0 / (self.rings - 1) as f64);
-        let mut theta = theta_min;
-        for r in 0..self.rings {
-            let (st, ct) = theta.sin_cos();
-            for s in 0..self.segs {
-                let phi = s as f64 / self.segs as f64 * TAU;
-                let d = c * ct + (e1 * phi.cos() + e2 * phi.sin()) * st;
-                put(1 + r * self.segs + s, d);
-            }
-            theta *= ratio;
-        }
-    }
 }
