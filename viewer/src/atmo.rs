@@ -314,7 +314,7 @@ fn weather_map() -> Vec<u8> {
                             let subtrop = g(24.0, 8.0);
                             let midlat = g(52.0, 12.0);
                             let polar = ((al - 60.0) / 15.0).clamp(0.0, 1.0);
-                            let climate = (0.5 + 0.25 * itcz - 0.2 * subtrop + 0.15 * midlat + 0.15 * polar + 0.25 * storm).clamp(0.05, 0.95);
+                            let climate = (0.57 + 0.12 * itcz - 0.18 * subtrop + 0.17 * midlat + 0.15 * polar + 0.25 * storm).clamp(0.05, 0.95);
                             // large weather systems, then smaller cloud fields
                             let big = fbm(p.map(|v| v * 3.0), 5, 1);
                             let cells = fbm(p.map(|v| v * 22.0), 3, 2);
@@ -326,7 +326,7 @@ fn weather_map() -> Vec<u8> {
                             // type: thunderstorms in the ITCZ and storm cores, trade cumulus,
                             // towering cumulus behind fronts, stratocumulus decks
                             let conv = (itcz * 1.1 + 0.45 * fbm(p.map(|v| v * 9.0), 3, 3) + 0.25 * midlat * (1.0 - storm)).clamp(0.0, 1.0);
-                            let ty = (0.3 + 0.75 * conv * (0.4 + 0.6 * cov) - 0.35 * deck - 0.15 * polar).clamp(0.0, 1.0);
+                            let ty = (0.3 + 0.95 * conv * (0.45 + 0.55 * cov) - 0.35 * deck - 0.15 * polar).clamp(0.0, 1.0);
                             // frontal stratiform bands: spiral arms of the storms and long zonal bands
                             let band = fbm([p[0] * 3.0, p[1] * 3.0, p[2] * 16.0], 4, 6);
                             let front = (((band + 0.15) * 2.5).clamp(0.0, 1.0) * (midlat * 0.8 + storm * 0.8)
@@ -553,6 +553,9 @@ float cloud_density(vec3 p, float fp) {
     }
     float spread = 0.32 * fc;
     float far = 0.0;   // how much of the result is an area average
+    // ~15 km cells: stratocumulus cells, cumulonimbus clusters
+    vec4 nm = noise3(bf / 60.0 + vec3(3.0, 7.0, 1.0));
+    float med = clamp(remap(nm.r, (nm.g * 0.6 + nm.b * 0.4) - 1.0, 1.0, 0.0, 1.0), 0.0, 1.0);
 
     // ---- convective family: stratocumulus, cumulus, towering cumulus, cumulonimbus
     float d = 0.0;
@@ -562,28 +565,41 @@ float cloud_density(vec3 p, float fp) {
     float hr = (h - CL_BOT) / (top - CL_BOT);
     if (hr < 1.0 && cov > 0.02) {
         float sc = 1.0 - smoothstep(0.0, 0.35, ty);   // stratocumulus: flat lumpy deck
-        float x = mix(cluster * 0.45 + cell * 0.8, cell * 0.6 + 0.45, sc);
+        // stratocumulus: closed cells ~15 km across, lumpy inside
+        float x = mix(cluster * 0.45 + cell * 0.8, med * 0.55 + cell * 0.35 + 0.3, sc);
         // threshold rises with height: flat bases, rounded (cauliflower) domes
         float thr = 0.98 - cov * 0.8 + mix(0.55 * hr * hr, 0.25 * hr, sc);
         d = soft_ramp(x, thr, thr + 0.16, spread) * smoothstep(0.0, 0.05, hr);
         far = fc;
     }
-    // anvil: flat sheet that spreads from cumulonimbus tops under the tropopause
-    float cb = smoothstep(0.75, 0.95, ty) * cov;
-    if (cb > 0.0 && h > CL_TOP - 2.4) {
-        float ah = (h - (CL_TOP - 2.4)) / 2.4;
-        float a = soft_ramp(cluster + 0.15 * cell, 0.85 - 0.45 * cb, 1.0 - 0.45 * cb, spread * 0.3);
-        a *= smoothstep(0.0, 0.3, ah) * (1.0 - smoothstep(0.75, 1.0, ah));
-        d = max(d, a * 0.7);
+    // ---- cumulonimbus: wide towers to the tropopause, flat anvils spreading far
+    // beyond them, an overshooting dome over the strongest updrafts
+    float cbw = smoothstep(0.68, 0.95, ty) * smoothstep(0.15, 0.5, cov);
+    if (cbw > 0.0) {
+        float core = med * 0.65 + cluster * 0.55;
+        float hn2 = (h - CL_BOT) / (CL_TOP - 0.8 - CL_BOT);
+        // towers narrow a little with height; billowy flanks from the cell noise
+        float tt = 1.08 - 0.42 * cbw + 0.12 * hn2;
+        float tower = soft_ramp(core + 0.3 * (cell - 0.5), tt, tt + 0.1, spread * 0.5)
+            * smoothstep(0.0, 0.03, hn2) * (1.0 - smoothstep(0.98, 1.0, hn2));
+        // overshooting top: a dome above the anvil where the core is strongest
+        float dome = soft_ramp(core, 1.12 - 0.1 * cbw, 1.2, spread * 0.3) * smoothstep(1.06, 0.98, hn2) * step(0.95, hn2);
+        // anvil: a sheet in the top ~15 % of the column, much wider than the tower
+        float an = smoothstep(0.8, 0.87, hn2) * (1.0 - smoothstep(0.95, 1.0, hn2));
+        float anvil = soft_ramp(core * 0.55 + cluster * 0.55 + cell * 0.1, 0.98 - 0.42 * cbw, 1.12 - 0.42 * cbw, spread * 0.3) * an * 0.55;
+        d = max(d, max(max(tower, dome) * cbw, anvil * cbw));
     }
-    // ---- frontal layer (altostratus / nimbostratus): streaky sheets 2.5–7 km
-    if (fr > 0.02 && h > 2.0 && h < 7.5) {
+    // ---- frontal layer (altostratus / nimbostratus): streaky sheets 2.5–7 km with
+    // a lumpy, uneven top (embedded convection) that catches low sun
+    if (fr > 0.02 && h > 2.0 && h < 8.5) {
         vec3 q = vec3(bf.x / 80.0, bf.y / 80.0, bf.z / 28.0);
         vec4 n = noise3(q + vec3(5.0, 11.0, 2.0));
         float st = n.r * 0.55 + n.g * 0.3 + cell * 0.25;
-        float base = 2.6 + 1.2 * n.b, ftop = 4.8 + 2.4 * fr * n.g;
-        float vp = smoothstep(base - 0.3, base + 0.4, h) * (1.0 - smoothstep(ftop - 0.8, ftop, h));
-        float f = soft_ramp(st, 1.0 - fr * 0.75, 1.15 - fr * 0.75, spread * 0.6) * vp * 0.55;
+        float base = 2.6 + 1.2 * n.b;
+        float ftop = 4.6 + 2.6 * fr * n.g + 1.6 * (cell - 0.5) + 0.8 * (cluster - 0.5);
+        float vp = smoothstep(base - 0.3, base + 0.4, h) * (1.0 - smoothstep(ftop - 0.9, ftop, h));
+        float f = soft_ramp(st, 1.0 - fr * 0.75, 1.15 - fr * 0.75, spread * 0.6) * vp;
+        f *= mix(0.35 + 0.9 * cell, 0.8, fc) * 0.6;
         d = max(d, f);
     }
     if (d <= 0.0) return 0.0;
@@ -1114,6 +1130,10 @@ impl Atmospheres {
         });
         if std::env::var("VIEWER_DEBUG").is_ok() {
             eprintln!("cloud noise + weather in {:.2} s", t0.elapsed().as_secs_f64());
+        }
+        if let Ok(path) = std::env::var("VIEWER_DUMP_WEATHER") {
+            // debugging aid: the generated weather map (R coverage, G type, B cirrus, A fronts)
+            let _ = image::RgbaImage::from_raw(WEATHER_W as u32, WEATHER_H as u32, weather.clone()).map(|i| i.save(path));
         }
         let cnoise = tex(ctx, &noise, 512, 512, TextureWrap::Clamp);
         let weather = tex(ctx, &weather, WEATHER_W, WEATHER_H, TextureWrap::Repeat);
