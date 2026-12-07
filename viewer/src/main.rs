@@ -718,14 +718,28 @@ async fn main() {
             };
             let sun_light = vec3(sun_col[0], sun_col[1], sun_col[2]) * lit;
             let ambient = vec3(0.035, 0.037, 0.045) + vec3(sky_col[0], sky_col[1], sky_col[2]);
-            // planet-shine: the lit planet below reflects sunlight back up
+            // planet-shine: sunlight reflected by the planet below. Irradiance from a
+            // Lambertian sphere ~ albedo × (1 − cos θ) for angular radius θ, times the
+            // lit fraction of the disc we see (phase); coloured like the planet seen
+            // from space (Earth: oceans + clouds, blue-white).
             let b = app.sys().body(frame_body);
             let down = -ship_pos.normalize();
-            let lit_below = (-down).dot(sun_pos.normalize()).max(0.0) as f32;
-            let size = (b.radius / ship_pos.length()).powi(2) as f32;
-            let c = b.atmosphere.as_ref().map_or(b.color, |a| a.color);
-            let k = 0.35 * lit_below * size;
-            ship_model.draw(app.vessel(), cam, sun_dir, sun_light, ambient, (down, vec3(c[0] * k + 0.6 * k, c[1] * k + 0.6 * k, c[2] * k + 0.6 * k)));
+            let sin_t = (b.radius / ship_pos.length()).min(1.0);
+            let cap = 1.0 - (1.0 - sin_t * sin_t).sqrt();
+            let phase = (0.5 + 0.6 * (-down).dot(sun_pos.normalize())).clamp(0.0, 1.0);
+            let (albedo, tint) = if b.name == "Earth" {
+                (0.30, [0.78f32, 0.87, 1.0])
+            } else {
+                let c = b.atmosphere.as_ref().map_or(b.color, |a| a.color);
+                (0.25, [c[0], c[1], c[2]])
+            };
+            let k = (albedo * cap * phase * 1.1) as f32;
+            let shine = vec3(tint[0] * k, tint[1] * k, tint[2] * k);
+            let pressure = fb.atmosphere.as_ref().map_or(0.0, |a| {
+                let alt = ship_pos.length() - fb.radius;
+                if alt > a.top_altitude { 0.0 } else { a.sample(alt.max(0.0)).pressure }
+            });
+            ship_model.draw(app.vessel(), cam, sun_dir, sun_light, ambient, (down, shine), pressure);
         }
         set_default_camera();
 

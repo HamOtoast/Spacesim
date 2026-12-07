@@ -107,6 +107,16 @@ from local disk; nothing is streamed while you play. Running the other mode repl
 Downloads are cached in `target/earth_cache/`, so an interrupted build picks up where it stopped.
 The viewer shows the attribution while the dataset is in use.
 
+### Ship lighting and engine plume
+
+The ship is lit by the sun through the air (orange at sunset), blue sky light inside an atmosphere,
+and **planetshine**: sunlight reflected by the planet below, from its real albedo (about 0.3 for
+Earth, blue-white from oceans and clouds), the part of the sky it covers and how much of the disc we
+see is lit. The SPS exhaust is a layered, animated plume in the style of the Waterfall mod: a hot core,
+the plume and a faint halo, with scrolling turbulence. Its shape follows the ambient pressure. In
+vacuum the hypergolic exhaust balloons out wide and translucent; low in the atmosphere it stays a
+tight column with shock diamonds.
+
 ### How it renders
 
 Positions are made camera-relative in `f64` before anything becomes `f32`. Each frame has two passes:
