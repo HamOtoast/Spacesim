@@ -49,6 +49,13 @@ fn bounds(k: Key) -> (f64, f64, f64) {
     (-PI + k.1 as f64 * size, FRAC_PI_2 - k.2 as f64 * size, size)
 }
 
+/// uv rectangle of patch `k` in a single equirectangular map (column 0 = 0° E).
+fn single_uv(k: Key) -> [f32; 4] {
+    let (lon0, lat0, size) = bounds(k);
+    let u0 = lon0.rem_euclid(2.0 * PI) / (2.0 * PI);
+    [u0 as f32, ((FRAC_PI_2 - lat0) / PI) as f32, (size / (2.0 * PI)) as f32, (size / PI) as f32]
+}
+
 fn dir(lat: f64, lon: f64) -> DVec3 {
     DVec3::new(lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin())
 }
@@ -264,8 +271,9 @@ enum Tex {
 }
 
 enum Imagery {
-    /// Tiled pyramid directory with `levels` levels.
-    Pyramid(PathBuf, u32),
+    /// Tiled pyramid directory with `levels` levels, plus the single global map
+    /// (if there is one) for places where no tile exists at any level.
+    Pyramid(PathBuf, u32, Option<TextureId>),
     /// One equirectangular map (column 0 = 0° E).
     Single(TextureId),
 }
@@ -512,7 +520,10 @@ impl Globes {
             let dir = self.asset_dir.clone();
             let pyramid = dir.as_ref().map(|d| d.join(&lname)).filter(|p| p.join("pyramid.txt").exists());
             let imagery = match pyramid.as_ref().and_then(|p| space_physics::terrain::PyramidInfo::read(p).ok().map(|i| (p.clone(), i))) {
-                Some((p, info)) => Imagery::Pyramid(p, info.color_levels),
+                Some((p, info)) => {
+                    let base = dir.as_ref().and_then(|d| load_single(&d.join(format!("{lname}_color.jpg")), ctx));
+                    Imagery::Pyramid(p, info.color_levels, base)
+                }
                 None => {
                     let single = dir.as_ref().and_then(|d| load_single(&d.join(format!("{lname}_color.jpg")), ctx));
                     Imagery::Single(single.unwrap_or_else(|| {
@@ -711,7 +722,7 @@ impl Globes {
         let night = g.night.unwrap_or(black);
         let detail = self.detail;
         let color_levels = match &g.imagery {
-            Imagery::Pyramid(_, l) => *l,
+            Imagery::Pyramid(_, l, _) => *l,
             Imagery::Single(_) => 0,
         };
         for k in &draw {
@@ -726,12 +737,8 @@ impl Globes {
             );
             // imagery: the best loaded tile at or above this patch
             let (tex, uv) = match &g.imagery {
-                Imagery::Single(t) => {
-                    let (lon0, lat0, size) = bounds(*k);
-                    let u0 = (lon0.rem_euclid(2.0 * PI)) / (2.0 * PI);
-                    ((*t), [u0 as f32, ((FRAC_PI_2 - lat0) / PI) as f32, (size / (2.0 * PI)) as f32, (size / PI) as f32])
-                }
-                Imagery::Pyramid(root, _) => {
+                Imagery::Single(t) => (*t, single_uv(*k)),
+                Imagery::Pyramid(root, _, base) => {
                     let want = k.0.min(color_levels - 1);
                     let mut lvl = want;
                     let mut found = None;
@@ -764,7 +771,10 @@ impl Globes {
                             let (fx, fy) = ((k.1 - (tk.1 << sh)) as f32, (k.2 - (tk.2 << sh)) as f32);
                             (t, [fx / n, fy / n, 1.0 / n, 1.0 / n])
                         }
-                        None => (black, [0.0, 0.0, 1.0, 1.0]),
+                        None => match base {
+                            Some(t) => (*t, single_uv(*k)),
+                            None => (black, [0.0, 0.0, 1.0, 1.0]),
+                        },
                     }
                 }
             };
@@ -857,8 +867,9 @@ impl Globes {
                         ctx.delete_texture(*t);
                     }
                 }
-                if let Imagery::Single(t) = g.imagery {
-                    ctx.delete_texture(t);
+                match g.imagery {
+                    Imagery::Single(t) | Imagery::Pyramid(_, _, Some(t)) => ctx.delete_texture(t),
+                    _ => {}
                 }
             }
         }

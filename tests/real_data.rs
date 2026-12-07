@@ -29,7 +29,15 @@ fn real_elevations() {
     let tycho_rim = h("Moon", -43.3, -11.2);
     println!("Everest {everest:.0} m, Mariana {trench:.0} m, Olympus {olympus:.0} m, Hellas {hellas:.0} m, Tycho {tycho_rim:.0} m");
     assert!(everest > 5_000.0, "{everest}");
-    assert!(trench < -7_000.0, "{trench}");
+    // the 500 m pyramid keeps ocean depth only down to 400 m (enough for shading)
+    let pyramid = earth_t.pyramid().is_some();
+    assert!(trench <= if pyramid { -399.0 } else { -7_000.0 }, "{trench}");
+    if pyramid {
+        assert!(everest > 8_000.0, "{everest}");
+        // lakes keep their surface level: the Dead Sea is ~430 m below sea level
+        let dead_sea = h("Earth", 31.5, 35.5);
+        assert!(dead_sea < -350.0, "{dead_sea}");
+    }
     assert!(olympus > 18_000.0, "{olympus}");
     assert!(hellas < -6_000.0, "{hellas}");
     // the ocean is the ground on Earth
