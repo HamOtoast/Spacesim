@@ -160,8 +160,8 @@ fn plume_builder(vac: f64) -> Builder {
     let lerp = |a: f64, b: f64| a + (b - a) * vac;
     // hypergolic exhaust in vacuum is faint and translucent (pale orange to violet)
     let a = |sea: f64, vacuum: f64| lerp(sea, vacuum).round() as u8;
-    p.lathe(&ring(1.2, lerp(1.6, 16.0), len, lerp(1.0, 0.45)), 40, [255, 150, 140, a(40.0, 18.0)]);
-    p.lathe(&ring(1.1, lerp(1.0, 6.5), len, lerp(1.0, 0.55)), 40, [255, 175, 130, a(120.0, 70.0)]);
+    p.lathe(&ring(1.2, lerp(1.6, 16.0), len, lerp(1.0, 0.45)), 40, [200, 150, 235, a(40.0, 7.0)]);
+    p.lathe(&ring(1.1, lerp(1.0, 6.5), len, lerp(1.0, 0.55)), 40, [255, 175, 150, a(120.0, 40.0)]);
     p.lathe(&ring(0.95, lerp(0.35, 1.4), lerp(5.0, 2.5), 1.0), 32, [255, 235, 210, a(200.0, 185.0)]);
     p
 }
@@ -227,7 +227,11 @@ void main() {
     // hot (white-yellow) near the throat, cooling to the layer's colour
     vec3 c = mix(color.rgb, vec3(1.0, 0.96, 0.9), exp(-q.x * 0.6));
     // the core is brightest on its axis, not at its rim
-    if (color.a > 0.7) a *= mix(1.0, 0.45, pl.z) * facing;
+    if (color.a > 0.7) {
+        // the core is its own short cone: fade it out over its length (no end cap)
+        float cl = q.x / mix(5.0, 2.5, pl.z);
+        a *= mix(1.0, 0.45, pl.z) * facing * (1.0 - smoothstep(0.25, 0.95, cl));
+    }
     gl_FragColor = vec4(c, clamp(a, 0.0, 1.0));
 }"#;
 
