@@ -11,8 +11,10 @@
 //!   [VIEWER_MAP_YAW/PITCH] [VIEWER_CAM_YAW/PITCH/DIST] [VIEWER_ADVANCE=seconds]
 //!   [VIEWER_NO_HELP=1] [VIEWER_THROTTLE=0..1] [VIEWER_STEP=1] [VIEWER_MENU=1]
 //!   [VIEWER_GLOBE_DEBUG=1] (prints level-of-detail statistics)
+//!   [VIEWER_CLOUDS=x] (cloud coverage multiplier; 0 = no clouds)
 
 mod assets;
+mod atmo;
 mod globe;
 mod hud;
 mod map;
@@ -455,23 +457,10 @@ impl App {
         let sun_elev = up.dot((bp - cam).normalize());
         let day = smoothstep(-0.12, 0.12, sun_elev);
         let sunset = smoothstep(-0.12, 0.0, sun_elev) * smoothstep(0.3, 0.02, sun_elev);
-        let c = atmo.color;
+        // the sky itself is drawn by the atmosphere pass: only dim the stars here
+        let _ = sunset;
         let k = (thick * day) as f32;
-        let s = (sunset * thick) as f32;
-        let zenith = Color::new(
-            (c[0] * k * 0.62 + s * 0.25).min(1.0),
-            (c[1] * k * 0.62 + s * 0.12).min(1.0),
-            (c[2] * k * 0.62 + s * 0.06).min(1.0),
-            1.0,
-        );
-        let h = globe::haze_color(c);
-        let horizon = Color::new(
-            (h[0] * k + s * 0.75).min(1.0),
-            (h[1] * k + s * 0.38).min(1.0),
-            (h[2] * k + s * 0.15).min(1.0),
-            1.0,
-        );
-        render::Sky { zenith, horizon, up, stars: (1.0 - (thick * day * 1.6).min(0.98)) as f32, daylight: k, glow: (thick * day.max(sunset)) as f32 }
+        render::Sky { stars: (1.0 - (thick * day * 1.6).min(0.98)) as f32, daylight: k, ..space }
     }
 
     fn sun_occluded(&self, from: DVec3) -> bool {
@@ -607,6 +596,7 @@ async fn main() {
     };
     app.menu = menu::Menu::new(app.target_idx);
     let mut globes = globe::Globes::new(dir.as_deref());
+    let mut atmos = atmo::Atmospheres::new();
     // which Earth dataset tools/earthdata built (a pyramid without a marker is a --full one)
     let earth_quality = dir.as_ref().filter(|d| d.join("earth/pyramid.txt").exists()).map(|d| {
         std::fs::read_to_string(d.join("earth/quality.txt")).map_or("full".to_string(), |s| s.trim().to_string())
@@ -674,8 +664,8 @@ async fn main() {
         if app.map_mode {
             sky = render::Sky { zenith: Color::new(0.0, 0.0, 0.003, 1.0), horizon: Color::new(0.0, 0.0, 0.003, 1.0), up: cam.normalize(), stars: 0.8, daylight: 0.0, glow: 0.0 };
         }
-        let (sky_tint, daylight) = (sky.zenith, sky.daylight);
-        let info = renderer.draw_scaled(&app.universe.systems[0], frame_body, cam, t, &view, &sky);
+        let daylight = sky.daylight;
+        let info = renderer.draw_scaled(&app.universe.systems[0], frame_body, cam, t, &view, &sky, &mut atmos);
 
         // pass B: true scale (LOD globe of the nearest solid body + the ship)
         Renderer::clear_depth();
@@ -694,14 +684,35 @@ async fn main() {
                     tc > 0.0 && (c - sun * tc).length() < ob.radius && tc < (pos[0] - pos[gid.0]).length()
                 }
             });
-            globes.draw(gid, b, rel, b.rotation.orientation(t), sun, if eclipse { 0.15 } else { 1.0 }, &view);
+            let vis = if eclipse { 0.15 } else { 1.0 };
+            let rot = b.rotation.orientation(t);
+            let sun_ang = sys.body(StarSystem::ROOT).radius / (pos[0] - pos[gid.0]).length();
+            let af = if app.map_mode { None } else { atmos.frame(gid, b, -rel, rot, sun, vis, sun_ang, t.as_f64(), &view) };
+            if let Some(f) = &af {
+                // sky first (rays that hit the ground are the globe's), then the ground through the air
+                atmos.draw(f, &view, true, None);
+            }
+            globes.draw(gid, b, rel, rot, sun, vis, &view, af.as_ref());
         }
         set_camera(&Renderer::true_scale_camera(&view));
         if !app.universe.crafts[SHIP].destroyed {
             let (sun_pos, _) = app.sys().state_relative(StarSystem::ROOT, frame_body, t);
             let sun_dir = (sun_pos - ship_pos).normalize();
             let lit = if app.sun_occluded(ship_pos) { 0.0 } else { 1.0 };
-            let ambient = vec3(0.035, 0.037, 0.045) + vec3(sky_tint.r, sky_tint.g, sky_tint.b) * (0.3 + 0.3 * daylight);
+            // sunlight through the air (reddens at sunset), and blue sky light
+            let fb = app.sys().body(frame_body);
+            let (sun_col, sky_col) = match atmo::AtmoParams::of(fb) {
+                Some(p) => {
+                    let r = ship_pos.length() / 1000.0;
+                    let tr = p.transmittance(r.max(p.ground as f64), ship_pos.normalize().dot(sun_dir));
+                    let b = p.rayleigh[2].max(1e-9);
+                    let sky = p.rayleigh.map(|c| c / b * 0.22 * daylight);
+                    (tr.map(|v| v as f32 * 1.1), sky)
+                }
+                None => ([1.0; 3], [0.0; 3]),
+            };
+            let sun_light = vec3(sun_col[0], sun_col[1], sun_col[2]) * lit;
+            let ambient = vec3(0.035, 0.037, 0.045) + vec3(sky_col[0], sky_col[1], sky_col[2]);
             // planet-shine: the lit planet below reflects sunlight back up
             let b = app.sys().body(frame_body);
             let down = -ship_pos.normalize();
@@ -709,7 +720,7 @@ async fn main() {
             let size = (b.radius / ship_pos.length()).powi(2) as f32;
             let c = b.atmosphere.as_ref().map_or(b.color, |a| a.color);
             let k = 0.35 * lit_below * size;
-            ship_model.draw(app.vessel(), cam, sun_dir, lit, ambient, (down, vec3(c[0] * k + 0.6 * k, c[1] * k + 0.6 * k, c[2] * k + 0.6 * k)));
+            ship_model.draw(app.vessel(), cam, sun_dir, sun_light, ambient, (down, vec3(c[0] * k + 0.6 * k, c[1] * k + 0.6 * k, c[2] * k + 0.6 * k)));
         }
         set_default_camera();
 

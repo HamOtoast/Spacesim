@@ -1,0 +1,889 @@
+//! Physically based atmospheres and volumetric clouds.
+//!
+//! * Scattering: Rayleigh + Mie + ozone absorption, single scattering along the
+//!   view ray with a cheap multiple-scattering term. Sun light reaching any
+//!   point comes from a transmittance table (altitude × sun angle) computed per
+//!   body at startup, so sunsets redden the light, the sky and the sun itself.
+//! * Clouds (Earth): a raymarched layer between 1.4 and 10 km. A procedural
+//!   weather map sets coverage and cloud type (ITCZ thunderstorms, clear
+//!   subtropics, spiral storms in the mid-latitudes, polar stratus); a tiling 3D
+//!   Perlin–Worley texture shapes and erodes the clouds. Lighting: sun
+//!   transmittance through the cloud (6-step light march), multiple-scattering
+//!   octaves, two-lobe phase (silver lining) and sky ambient. A thin cirrus sheet
+//!   sits at 10.5 km, and clouds shadow the ground.
+//!
+//! The same GLSL (`GLSL`) is used by the full-screen sky pass (here), the LOD
+//! globe's fragment shader and, for distant planets, the sky pass drawn over
+//! the scaled-space sphere. Everything is in kilometres relative to the planet
+//! centre, in world axes.
+
+use crate::render::View;
+use macroquad::miniquad::*;
+use macroquad::prelude::{get_internal_gl, Mat4, Vec4};
+use space_physics::math::{DQuat, DVec3};
+use space_physics::system::{BodyId, CelestialBody};
+use std::collections::HashMap;
+
+/// Physical description of one atmosphere [km, per km].
+#[derive(Clone, Copy)]
+pub struct AtmoParams {
+    pub ground: f32,
+    pub top: f32,
+    pub h_r: f32,
+    pub h_m: f32,
+    pub rayleigh: [f32; 3],
+    pub mie_scat: [f32; 3],
+    pub mie_ext: [f32; 3],
+    pub mie_g: f32,
+    pub ozone: [f32; 3],
+    pub clouds: bool,
+    pub exposure: f32,
+}
+
+impl AtmoParams {
+    pub fn of(b: &CelestialBody) -> Option<Self> {
+        let a = b.atmosphere.as_ref()?;
+        let ground = (b.radius / 1000.0) as f32;
+        let top_phys = (a.top_altitude / 1000.0) as f32;
+        let p = |h_r: f32, h_m: f32, top: f32, rayleigh: [f32; 3], mie_scat: [f32; 3], mie_ext: [f32; 3], mie_g: f32| AtmoParams {
+            ground,
+            top: ground + top.min(top_phys.max(10.0 * h_r)),
+            h_r,
+            h_m,
+            rayleigh,
+            mie_scat,
+            mie_ext,
+            mie_g,
+            ozone: [0.0; 3],
+            clouds: false,
+            exposure: 1.0,
+        };
+        Some(match b.name.as_str() {
+            "Earth" => AtmoParams {
+                ozone: [0.650e-3, 1.881e-3, 0.085e-3],
+                clouds: true,
+                ..p(8.0, 1.2, 100.0, [5.802e-3, 13.558e-3, 33.1e-3], [3.996e-3; 3], [4.40e-3; 3], 0.8)
+            },
+            // suspended dust: butterscotch sky
+            "Mars" => p(11.1, 11.1, 120.0, [0.25e-3, 0.6e-3, 1.4e-3], [36e-3, 26e-3, 17e-3], [40e-3, 34e-3, 30e-3], 0.76),
+            // thick CO₂ and the sulphuric-acid haze
+            "Venus" => p(15.9, 15.9, 250.0, [20e-3, 40e-3, 85e-3], [260e-3, 230e-3, 150e-3], [270e-3, 250e-3, 200e-3], 0.7),
+            // tholin haze
+            "Titan" => p(40.0, 40.0, 600.0, [1e-3, 2e-3, 5e-3], [20e-3, 12e-3, 4e-3], [26e-3, 21e-3, 17e-3], 0.6),
+            "Jupiter" => p(27.0, 27.0, 320.0, [2.5e-3, 5.0e-3, 10e-3], [2.0e-3, 1.9e-3, 1.6e-3], [2.2e-3, 2.1e-3, 2.0e-3], 0.7),
+            "Saturn" => p(59.5, 59.5, 700.0, [1.2e-3, 2.2e-3, 4.0e-3], [1.4e-3, 1.3e-3, 1.0e-3], [1.5e-3, 1.4e-3, 1.3e-3], 0.7),
+            "Uranus" => p(27.7, 27.7, 330.0, [1.5e-3, 5.0e-3, 8.0e-3], [0.5e-3; 3], [0.6e-3; 3], 0.7),
+            "Neptune" => p(19.7, 19.7, 240.0, [1.5e-3, 4.5e-3, 11e-3], [0.5e-3; 3], [0.6e-3; 3], 0.7),
+            _ => {
+                // generic: tint from the body's atmosphere colour, strength from its surface pressure
+                let k = ((a.surface_pressure / 101_325.0) as f32).clamp(0.0005, 3.0);
+                let c = a.color;
+                let h = 20.0;
+                p(h, h, 12.0 * h, [c[0] * 6e-3 * k, c[1] * 10e-3 * k, c[2] * 18e-3 * k], [1e-3 * k; 3], [1.2e-3 * k; 3], 0.7)
+            }
+        })
+    }
+
+    fn density(&self, h: f64) -> [f64; 3] {
+        let h = h.max(0.0);
+        [(-h / self.h_r as f64).exp(), (-h / self.h_m as f64).exp(), (1.0 - (h - 25.0).abs() / 15.0).max(0.0)]
+    }
+
+    fn extinction(&self, h: f64) -> [f64; 3] {
+        let d = self.density(h);
+        [0, 1, 2].map(|i| self.rayleigh[i] as f64 * d[0] + self.mie_ext[i] as f64 * d[1] + self.ozone[i] as f64 * d[2])
+    }
+
+    /// Transmittance from radius `r` [km] toward a direction at cosine `mu` from the zenith.
+    pub fn transmittance(&self, r: f64, mu: f64) -> [f64; 3] {
+        let (g, top) = (self.ground as f64, self.top as f64);
+        // hits the ground?
+        if mu < 0.0 && r * r * (mu * mu - 1.0) + g * g >= 0.0 {
+            return [0.0; 3];
+        }
+        let disc = r * r * (mu * mu - 1.0) + top * top;
+        let len = (-r * mu + disc.max(0.0).sqrt()).max(0.0);
+        let n = 64;
+        let mut od = [0.0; 3];
+        for i in 0..n {
+            let t = (i as f64 + 0.5) / n as f64 * len;
+            let rr = (r * r + t * t + 2.0 * r * mu * t).sqrt();
+            let e = self.extinction(rr - g);
+            for c in 0..3 {
+                od[c] += e[c] * len / n as f64;
+            }
+        }
+        od.map(|o| (-o).exp())
+    }
+}
+
+const LUT_W: usize = 256; // sun cosine, −1 … 1
+const LUT_H: usize = 64; // sqrt(altitude / thickness)
+
+fn transmittance_lut(p: &AtmoParams) -> Vec<u8> {
+    let mut out = vec![0u8; LUT_W * LUT_H * 4];
+    for j in 0..LUT_H {
+        let x = j as f64 / (LUT_H - 1) as f64;
+        let r = p.ground as f64 + x * x * (p.top - p.ground) as f64;
+        for i in 0..LUT_W {
+            let mu = i as f64 / (LUT_W - 1) as f64 * 2.0 - 1.0;
+            let t = p.transmittance(r, mu);
+            let o = (j * LUT_W + i) * 4;
+            for c in 0..3 {
+                out[o + c] = (t[c].sqrt() * 255.0).round() as u8; // sqrt: more precision for sunsets
+            }
+            out[o + 3] = 255;
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ noise
+
+fn hash3(x: i32, y: i32, z: i32, seed: u32) -> u32 {
+    let mut h = (x as u32).wrapping_mul(0x8da6_b343) ^ (y as u32).wrapping_mul(0xd816_3841) ^ (z as u32).wrapping_mul(0xcb1a_b31f) ^ seed.wrapping_mul(0x9e37_79b9);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b_3c6d);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297a_2d39);
+    h ^ (h >> 15)
+}
+
+fn unit(h: u32) -> f64 {
+    (h & 0xff_ffff) as f64 / 16_777_216.0
+}
+
+/// Tiling gradient noise (period `per` cells), about −1 … 1.
+fn perlin(p: [f64; 3], per: i32, seed: u32) -> f64 {
+    let i = p.map(|v| v.floor() as i32);
+    let f = [p[0] - i[0] as f64, p[1] - i[1] as f64, p[2] - i[2] as f64];
+    let fade = |t: f64| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    let u = f.map(fade);
+    let grad = |dx: i32, dy: i32, dz: i32| {
+        let h = hash3((i[0] + dx).rem_euclid(per), (i[1] + dy).rem_euclid(per), (i[2] + dz).rem_euclid(per), seed);
+        let g = [unit(h) * 2.0 - 1.0, unit(h >> 8 | h << 24) * 2.0 - 1.0, unit(h >> 16 | h << 16) * 2.0 - 1.0];
+        g[0] * (f[0] - dx as f64) + g[1] * (f[1] - dy as f64) + g[2] * (f[2] - dz as f64)
+    };
+    let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
+    let x00 = lerp(grad(0, 0, 0), grad(1, 0, 0), u[0]);
+    let x10 = lerp(grad(0, 1, 0), grad(1, 1, 0), u[0]);
+    let x01 = lerp(grad(0, 0, 1), grad(1, 0, 1), u[0]);
+    let x11 = lerp(grad(0, 1, 1), grad(1, 1, 1), u[0]);
+    lerp(lerp(x00, x10, u[1]), lerp(x01, x11, u[1]), u[2]) * 1.6
+}
+
+/// Tiling inverted Worley noise (1 at feature points, 0 far away), `cells` per period.
+fn worley(p: [f64; 3], cells: i32, seed: u32) -> f64 {
+    let q = p.map(|v| v * cells as f64);
+    let i = q.map(|v| v.floor() as i32);
+    let mut best = 9.0f64;
+    for dz in -1..=1 {
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let c = [i[0] + dx, i[1] + dy, i[2] + dz];
+                let h = hash3(c[0].rem_euclid(cells), c[1].rem_euclid(cells), c[2].rem_euclid(cells), seed);
+                let fp = [c[0] as f64 + unit(h), c[1] as f64 + unit(h.rotate_left(11)), c[2] as f64 + unit(h.rotate_left(22))];
+                let d = (fp[0] - q[0]).powi(2) + (fp[1] - q[1]).powi(2) + (fp[2] - q[2]).powi(2);
+                best = best.min(d);
+            }
+        }
+    }
+    1.0 - best.sqrt().min(1.0)
+}
+
+const NOISE: usize = 64; // 64³ voxels, packed as 8 × 8 slices of 64² in a 512² texture
+
+/// R: Perlin–Worley (cloud shapes), G/B/A: Worley fBm at increasing frequency.
+fn cloud_noise() -> Vec<u8> {
+    let mut out = vec![0u8; 512 * 512 * 4];
+    let slices: Vec<(usize, Vec<u8>)> = std::thread::scope(|s| {
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
+        let hs: Vec<_> = (0..threads)
+            .map(|t| {
+                s.spawn(move || {
+                    let mut v = Vec::new();
+                    for z in (t..NOISE).step_by(threads) {
+                        let mut sl = vec![0u8; NOISE * NOISE * 4];
+                        for y in 0..NOISE {
+                            for x in 0..NOISE {
+                                let p = [x as f64 / NOISE as f64, y as f64 / NOISE as f64, z as f64 / NOISE as f64];
+                                let mut pf = 0.0;
+                                let (mut amp, mut sum) = (1.0, 0.0);
+                                for o in 0..4 {
+                                    let per = 4 << o;
+                                    pf += perlin(p.map(|c| c * per as f64), per, 11 + o as u32) * amp;
+                                    sum += amp;
+                                    amp *= 0.5;
+                                }
+                                let pf = (pf / sum * 0.5 + 0.5).clamp(0.0, 1.0);
+                                let w = |c: i32, s: u32| worley(p, c, s);
+                                let w1 = w(4, 1) * 0.625 + w(8, 2) * 0.25 + w(16, 3) * 0.125;
+                                // Perlin–Worley: billowy Perlin, carved by Worley cells
+                                let pw = (pf - (1.0 - w1)).max(0.0) / w1.max(1e-3);
+                                let pw = (pw * 0.5 + w1 * 0.5).clamp(0.0, 1.0);
+                                let g = w(8, 4) * 0.625 + w(16, 5) * 0.25 + w(32, 6) * 0.125;
+                                let b = w(16, 7) * 0.625 + w(32, 8) * 0.25 + w(64, 9) * 0.125;
+                                let a = w(32, 10) * 0.625 + w(64, 11) * 0.25 + w(64, 12) * 0.125;
+                                let o = (y * NOISE + x) * 4;
+                                sl[o] = (pw * 255.0) as u8;
+                                sl[o + 1] = (g * 255.0) as u8;
+                                sl[o + 2] = (b * 255.0) as u8;
+                                sl[o + 3] = (a * 255.0) as u8;
+                            }
+                        }
+                        v.push((z, sl));
+                    }
+                    v
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    for (z, sl) in slices {
+        let (ox, oy) = ((z % 8) * NOISE, (z / 8) * NOISE);
+        for y in 0..NOISE {
+            let dst = ((oy + y) * 512 + ox) * 4;
+            out[dst..dst + NOISE * 4].copy_from_slice(&sl[y * NOISE * 4..(y + 1) * NOISE * 4]);
+        }
+    }
+    out
+}
+
+/// Smooth 3D noise on the sphere (not tiling), about −1 … 1.
+fn fbm(p: [f64; 3], octaves: u32, seed: u32) -> f64 {
+    let (mut s, mut amp, mut f, mut norm) = (0.0, 1.0, 1.0, 0.0);
+    for o in 0..octaves {
+        s += perlin(p.map(|c| c * f + 37.0 * o as f64), 1 << 30, seed + o) * amp;
+        norm += amp;
+        amp *= 0.5;
+        f *= 2.03;
+    }
+    s / norm
+}
+
+const WEATHER_W: usize = 1024;
+const WEATHER_H: usize = 512;
+
+/// Procedural weather (equirectangular, column 0 = 180° W):
+/// R: cloud coverage, G: cloud type (0 stratus, 0.5 cumulus, 1 cumulonimbus), B: cirrus.
+fn weather_map() -> Vec<u8> {
+    // storm centres in the mid-latitudes (deterministic)
+    let storms: Vec<([f64; 3], f64, f64)> = (0..18)
+        .map(|i| {
+            let h = hash3(i, 7, 3, 99);
+            let north = i % 2 == 0;
+            let lat = (38.0 + unit(h) * 26.0).to_radians() * if north { 1.0 } else { -1.0 };
+            let lon = (unit(h.rotate_left(9)) * 360.0 - 180.0).to_radians();
+            let radius = 0.10 + unit(h.rotate_left(17)) * 0.10; // radians (~600-1300 km)
+            let spin = if north { 1.0 } else { -1.0 } * (2.2 + unit(h.rotate_left(25)) * 1.6);
+            ([lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()], radius, spin)
+        })
+        .collect();
+    let rows: Vec<Vec<u8>> = std::thread::scope(|s| {
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
+        let storms = &storms;
+        let hs: Vec<_> = (0..threads)
+            .map(|t| {
+                s.spawn(move || {
+                    let mut rows = Vec::new();
+                    for y in (t..WEATHER_H).step_by(threads) {
+                        let mut row = vec![0u8; WEATHER_W * 4];
+                        let lat = (0.5 - (y as f64 + 0.5) / WEATHER_H as f64) * std::f64::consts::PI;
+                        for x in 0..WEATHER_W {
+                            let lon = ((x as f64 + 0.5) / WEATHER_W as f64 - 0.5) * std::f64::consts::TAU;
+                            let mut p = [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()];
+                            // spiral storms: swirl the sampling position around each centre
+                            let mut storm = 0.0f64;
+                            for &(c, r, spin) in storms {
+                                let d = (p[0] * c[0] + p[1] * c[1] + p[2] * c[2]).clamp(-1.0, 1.0).acos();
+                                if d < r * 1.6 {
+                                    let k = (1.0 - d / (r * 1.6)).max(0.0);
+                                    let ang = spin * k * k;
+                                    // rotate p about axis c by ang (Rodrigues)
+                                    let (sa, ca) = ang.sin_cos();
+                                    let cx = [c[1] * p[2] - c[2] * p[1], c[2] * p[0] - c[0] * p[2], c[0] * p[1] - c[1] * p[0]];
+                                    let cd = c[0] * p[0] + c[1] * p[1] + c[2] * p[2];
+                                    p = [0, 1, 2].map(|i| p[i] * ca + cx[i] * sa + c[i] * cd * (1.0 - ca));
+                                    storm = storm.max(k);
+                                }
+                            }
+                            let al = lat.abs().to_degrees();
+                            let g = |m: f64, w: f64| (-((al - m) / w).powi(2)).exp();
+                            let itcz = (-((lat.to_degrees() - 5.0) / 9.0).powi(2)).exp();
+                            let subtrop = g(26.0, 8.0);
+                            let midlat = g(52.0, 13.0);
+                            let polar = ((al - 62.0) / 18.0).clamp(0.0, 1.0);
+                            let climate = (0.56 + 0.28 * itcz - 0.24 * subtrop + 0.22 * midlat + 0.12 * polar + 0.3 * storm).clamp(0.05, 0.97);
+                            // large weather systems, then cloud streets / cells
+                            let big = fbm(p.map(|v| v * 3.0), 5, 1);
+                            let cells = fbm(p.map(|v| v * 22.0), 3, 2);
+                            let n = big * 0.75 + cells * 0.35;
+                            let cov = ((n + 0.5 - (1.0 - climate) * 0.85) * 1.9).clamp(0.0, 1.0);
+                            // type: deep convection in the ITCZ, fair-weather cumulus in the trades,
+                            // frontal stratiform in storms, stratus near the poles
+                            let conv = (itcz * 0.9 + 0.3 * fbm(p.map(|v| v * 9.0), 3, 3)).clamp(0.0, 1.0);
+                            let ty = (0.45 + 0.5 * conv * cov - 0.25 * storm * (1.0 - itcz) - 0.3 * polar).clamp(0.0, 1.0);
+                            // cirrus: streaks along the jet streams and anvils over the ITCZ
+                            let streak = fbm([p[0] * 2.5, p[1] * 2.5, p[2] * 14.0], 4, 4);
+                            let jets = g(42.0, 10.0) + itcz * 0.6 + storm * 0.5;
+                            let ci = ((streak + 0.2) * 2.0 * jets).clamp(0.0, 1.0);
+                            let o = x * 4;
+                            row[o] = (cov * 255.0) as u8;
+                            row[o + 1] = (ty * 255.0) as u8;
+                            row[o + 2] = (ci * 255.0) as u8;
+                            row[o + 3] = 255;
+                        }
+                        rows.push((y, row));
+                    }
+                    rows
+                })
+            })
+            .collect();
+        let mut all: Vec<(usize, Vec<u8>)> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        all.sort_by_key(|r| r.0);
+        all.into_iter().map(|r| r.1).collect()
+    });
+    rows.concat()
+}
+
+// ------------------------------------------------------------------ GPU side
+
+/// Uniforms shared by every shader that includes `GLSL` (in this order).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AtmoU {
+    pub a: [f32; 4],    // ground radius, top radius, Rayleigh H, Mie H [km]
+    pub ray: [f32; 4],  // Rayleigh scattering /km, Mie g
+    pub mie: [f32; 4],  // Mie scattering /km, w: cloud coverage multiplier
+    pub mext: [f32; 4], // Mie extinction /km
+    pub oz: [f32; 4],   // ozone absorption /km, w: clouds on
+    pub cam: [f32; 4],  // camera rel. planet centre [km], w: exposure
+    pub sun: [f32; 4],  // direction to the sun, w: sun visibility
+    pub body: Mat4,     // world → body-fixed
+    pub cl: [f32; 4],   // x: time [s], y: radians per pixel, z: sun angular radius, w: unused
+    pub mode: [f32; 4], // x: 1 = leave rays that hit the ground to the globe
+}
+
+pub fn uniform_descs() -> Vec<UniformDesc> {
+    let f4 = |n: &str| UniformDesc::new(n, UniformType::Float4);
+    vec![
+        f4("atm_a"),
+        f4("atm_ray"),
+        f4("atm_mie"),
+        f4("atm_mext"),
+        f4("atm_oz"),
+        f4("atm_cam"),
+        f4("atm_sun"),
+        UniformDesc::new("atm_body", UniformType::Mat4),
+        f4("atm_cl"),
+        f4("atm_mode"),
+    ]
+}
+
+/// Texture samplers `GLSL` needs (bind in this order after a shader's own).
+pub const IMAGES: [&str; 3] = ["tlut", "weather", "cnoise"];
+
+/// One body's atmosphere, ready to draw this frame.
+#[derive(Clone, Copy)]
+pub struct AtmoFrame {
+    pub u: AtmoU,
+    pub images: [TextureId; 3],
+    pub params: AtmoParams,
+}
+
+pub const GLSL: &str = r#"
+uniform sampler2D tlut;
+uniform sampler2D weather;
+uniform sampler2D cnoise;
+uniform vec4 atm_a;
+uniform vec4 atm_ray;
+uniform vec4 atm_mie;
+uniform vec4 atm_mext;
+uniform vec4 atm_oz;
+uniform vec4 atm_cam;
+uniform vec4 atm_sun;
+uniform mat4 atm_body;
+uniform vec4 atm_cl;
+uniform vec4 atm_mode;
+
+const float PI = 3.14159265;
+const float E_SUN = 20.0;
+const float CL_BOT = 1.4;
+const float CL_TOP = 10.0;
+const float CI_ALT = 10.5;
+const float SIGMA = 9.0;
+
+vec2 sphere_hit(vec3 ro, vec3 rd, float r) {
+    float b = dot(ro, rd);
+    float l = length(ro);
+    float c = (l - r) * (l + r);
+    float d = b * b - c;
+    if (d < 0.0) return vec2(1e9, -1e9);
+    d = sqrt(d);
+    return vec2(-b - d, -b + d);
+}
+
+float remap(float v, float a, float b, float c, float d) {
+    return c + (v - a) / (b - a) * (d - c);
+}
+
+vec3 sun_trans(vec3 p) {
+    float r = length(p);
+    float mu = dot(p, atm_sun.xyz) / r;
+    float x = sqrt(clamp((r - atm_a.x) / (atm_a.y - atm_a.x), 0.0, 1.0));
+    vec3 t = texture2D(tlut, vec2(mu * 0.498 + 0.5, x * 0.984 + 0.008)).rgb;
+    return t * t * atm_sun.w;
+}
+
+float phase_r(float c) { return 0.0596831 * (1.0 + c * c); }
+float phase_hg(float c, float g) {
+    float g2 = g * g;
+    return 0.0795775 * (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * c, 1e-4), 1.5);
+}
+
+// single scattering + a multiple-scattering term over [ta, tb]
+void scatter(vec3 ro, vec3 rd, float ta, float tb, out vec3 L, out vec3 T) {
+    L = vec3(0.0);
+    T = vec3(1.0);
+    if (tb <= ta) return;
+    float nu = dot(rd, atm_sun.xyz);
+    float pr = phase_r(nu);
+    float pm = phase_hg(nu, atm_ray.w);
+    float prev = ta;
+    for (int i = 0; i < 14; i++) {
+        float f = (float(i) + 1.0) / 14.0;
+        float t = ta + (tb - ta) * f * f;
+        float dt = t - prev;
+        vec3 p = ro + rd * (t - dt * 0.5);
+        prev = t;
+        float h = max(length(p) - atm_a.x, 0.0);
+        float dr = exp(-h / atm_a.z);
+        float dm = exp(-h / atm_a.w);
+        float doz = max(0.0, 1.0 - abs(h - 25.0) / 15.0);
+        vec3 ext = atm_ray.rgb * dr + atm_mext.rgb * dm + atm_oz.rgb * doz;
+        vec3 sr = atm_ray.rgb * dr;
+        vec3 sm = atm_mie.rgb * dm;
+        vec3 st = sun_trans(p);
+        vec3 S = E_SUN * (st * (sr * pr + sm * pm) + (sr + sm) * (st * 0.03 + 0.0015 * atm_sun.w * max(dot(normalize(p), atm_sun.xyz) + 0.2, 0.0)));
+        vec3 tr = exp(-ext * dt);
+        L += T * (S - S * tr) / max(ext, vec3(1e-8));
+        T *= tr;
+    }
+}
+
+// ---- clouds
+vec4 noise3(vec3 p) {
+    p = fract(p);
+    float z = p.z * 64.0 - 0.5;
+    float zi = floor(z);
+    float f = z - zi;
+    float s0 = mod(zi + 64.0, 64.0);
+    float s1 = mod(zi + 65.0, 64.0);
+    vec2 uv = (p.xy * 63.0 + 0.5) / 512.0;
+    vec2 o0 = vec2(mod(s0, 8.0), floor(s0 / 8.0)) * 0.125;
+    vec2 o1 = vec2(mod(s1, 8.0), floor(s1 / 8.0)) * 0.125;
+    return mix(texture2D(cnoise, o0 + uv), texture2D(cnoise, o1 + uv), f);
+}
+
+// body-fixed position, moved by the winds (easterly trades, westerlies)
+vec3 wind_pos(vec3 p) {
+    vec3 bf = (atm_body * vec4(p, 0.0)).xyz;
+    float lat = abs(bf.z) / length(bf);
+    float w = -0.9e-6 * (1.0 - smoothstep(0.35, 0.55, lat)) + 2.4e-6 * smoothstep(0.45, 0.7, lat) * (1.0 - smoothstep(0.9, 0.98, lat));
+    float a = w * atm_cl.x;
+    float c = cos(a), s = sin(a);
+    return vec3(c * bf.x + s * bf.y, -s * bf.x + c * bf.y, bf.z);
+}
+
+vec4 weather_at(vec3 bf) {
+    vec3 n = normalize(bf);
+    float lat = asin(clamp(n.z, -1.0, 1.0));
+    float lon = atan(n.y, n.x);
+    return texture2D(weather, vec2(fract(lon / (2.0 * PI) + 0.5), 0.5 - lat / PI));
+}
+
+// `fp`: size of a pixel at p [km]; detail that would alias fades into smooth coverage
+float cloud_density(vec3 p, float fp) {
+    float h = length(p) - atm_a.x;
+    float hn = (h - CL_BOT) / (CL_TOP - CL_BOT);
+    if (hn < 0.0 || hn > 1.0) return 0.0;
+    vec3 bf = wind_pos(p);
+    vec4 w = weather_at(bf);
+    float cov = clamp(w.r * atm_mie.w, 0.0, 1.0);
+    if (cov < 0.03) return 0.0;
+    float ty = w.g;
+    // height profiles: stratus (thin, low), cumulus, cumulonimbus (to the tropopause)
+    float st = smoothstep(0.0, 0.03, hn) * (1.0 - smoothstep(0.08, 0.14, hn));
+    float cu = smoothstep(0.0, 0.06, hn) * (1.0 - smoothstep(0.22 + 0.15 * cov, 0.45 + 0.15 * cov, hn));
+    float cb = smoothstep(0.0, 0.06, hn) * (1.0 - smoothstep(0.8, 1.0, hn));
+    float grad = ty < 0.5 ? mix(st, cu, ty * 2.0) : mix(cu, cb, ty * 2.0 - 1.0);
+    if (grad <= 0.0) return 0.0;
+    float far = smoothstep(1.5, 7.0, fp);
+    // coarse octave (~150 km cells): breaks big systems into cells and ragged edges from far away
+    vec4 nf = noise3(bf / 150.0 + vec3(17.0, 3.0, 9.0));
+    float shape = clamp(0.35 + 0.55 * remap(nf.r, (nf.g * 0.7 + nf.b * 0.3) - 1.0, 1.0, 0.0, 1.0), 0.0, 1.0);
+    if (far < 1.0) {
+        vec4 n = noise3(bf / 26.0);
+        float fbm = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
+        shape = mix(remap(n.r, fbm - 1.0, 1.0, 0.0, 1.0), shape, far);
+    }
+    float c = clamp(remap(shape * grad, 1.0 - cov, 1.0, 0.0, 1.0), 0.0, 1.0) * cov;
+    if (c <= 0.0) return 0.0;
+    if (fp < 0.25) {
+        vec4 d = noise3(bf / 3.0 + vec3(0.0, 0.0, atm_cl.x * 2e-5));
+        float df = d.g * 0.625 + d.b * 0.25 + d.a * 0.125;
+        df = mix(df, 1.0 - df, clamp(hn * 6.0, 0.0, 1.0)); // wispy bases, billowy tops
+        c = clamp(remap(c, df * 0.3, 1.0, 0.0, 1.0), 0.0, 1.0);
+    }
+    return c;
+}
+
+float light_od(vec3 p) {
+    float od = 0.0;
+    float stp = 0.18;
+    vec3 q = p;
+    for (int j = 0; j < 6; j++) {
+        q += atm_sun.xyz * stp;
+        od += cloud_density(q, max(stp, 0.3)) * stp;
+        stp *= 1.7;
+    }
+    return od * SIGMA;
+}
+
+// raymarch the cloud layer between c0 and c1: rgb luminance, a transmittance
+vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float tdepth) {
+    vec3 L = vec3(0.0);
+    float T = 1.0;
+    float wsum = 0.0, tsum = 0.0;
+    float nu = dot(rd, atm_sun.xyz);
+    float len = min(c1 - c0, 180.0);
+    float dt = len / 64.0;
+    float t = c0 + dt * jitter;
+    vec3 sky = vec3(0.32, 0.5, 0.95);
+    for (int i = 0; i < 64; i++) {
+        if (T < 0.02 || t > c0 + len) break;
+        vec3 p = ro + rd * t;
+        float d = cloud_density(p, t * atm_cl.y);
+        if (d > 0.0) {
+            float ext = d * SIGMA;
+            float od = light_od(p);
+            vec3 sunc = sun_trans(p) * E_SUN;
+            // multiple-scattering octaves (brighter, softer interiors) and silver lining
+            float ms = 0.0;
+            float a = 1.0, b = 1.0, g = 1.0;
+            for (int k = 0; k < 3; k++) {
+                ms += a * exp(-od * b) * (phase_hg(nu, 0.72 * g) * 0.7 + phase_hg(nu, -0.25 * g) * 0.3);
+                a *= 0.5; b *= 0.4; g *= 0.5;
+            }
+            float powder = 1.0 - 0.75 * exp(-ext * 0.6);
+            float hn = clamp((length(p) - atm_a.x - CL_BOT) / (CL_TOP - CL_BOT), 0.0, 1.0);
+            float day = smoothstep(-0.12, 0.3, dot(normalize(p), atm_sun.xyz)) * atm_sun.w;
+            vec3 amb = (sky * (0.45 + 0.55 * hn) + vec3(0.25) * (1.0 - hn) * 0.4) * day * E_SUN * 0.045;
+            vec3 S = sunc * ms * powder * 2.2 + amb;
+            float tr = exp(-ext * dt);
+            float w = T * (1.0 - tr);
+            L += S * w;
+            wsum += w;
+            tsum += t * w;
+            T *= tr;
+        }
+        t += dt;
+    }
+    tdepth = wsum > 1e-4 ? tsum / wsum : c1;
+    return vec4(L, T);
+}
+
+// thin cirrus sheet: rgb luminance, a opacity
+vec4 cirrus(vec3 ro, vec3 rd, float t) {
+    vec3 p = ro + rd * t;
+    vec3 bf = wind_pos(p);
+    float c = weather_at(bf).b;
+    if (c < 0.02) return vec4(0.0);
+    vec4 n = noise3(vec3(bf.x / 90.0, bf.y / 90.0, bf.z / 14.0));
+    vec4 m = noise3(bf / 11.0);
+    float d = clamp((n.r * 0.7 + m.g * 0.5 - (1.15 - c)) * 2.5, 0.0, 1.0) * 0.55;
+    if (d <= 0.0) return vec4(0.0);
+    float nu = dot(rd, atm_sun.xyz);
+    vec3 sunc = sun_trans(p) * E_SUN;
+    float day = smoothstep(-0.12, 0.3, dot(normalize(p), atm_sun.xyz)) * atm_sun.w;
+    vec3 col = sunc * (phase_hg(nu, 0.6) * 0.7 + 0.08) * 3.0 + vec3(0.32, 0.5, 0.95) * day * E_SUN * 0.03;
+    return vec4(col * d, d);
+}
+
+// everything between the camera and distance tmax along rd: luminance and transmittance
+void render_ray(vec3 ro, vec3 rd, float tmax, float jitter, out vec3 L, out vec3 T) {
+    L = vec3(0.0);
+    T = vec3(1.0);
+    vec2 top = sphere_hit(ro, rd, atm_a.y);
+    if (top.y <= 0.0) return;
+    float ta = max(top.x, 0.0);
+    float tb = min(top.y, tmax);
+    if (tb <= ta) return;
+    vec4 cl = vec4(0.0, 0.0, 0.0, 1.0);
+    float split = tb;
+    if (atm_oz.w > 0.5) {
+        float rc = length(ro);
+        vec2 outer = sphere_hit(ro, rd, atm_a.x + CL_TOP);
+        vec2 inner = sphere_hit(ro, rd, atm_a.x + CL_BOT);
+        float c0 = max(outer.x, 0.0);
+        float c1 = min(outer.y, tb);
+        if (rc < atm_a.x + CL_BOT) c0 = max(c0, inner.y);
+        else if (inner.x > 0.0 && inner.x < 1e8) c1 = min(c1, inner.x);
+        float tc = tb;
+        if (c1 > c0) cl = march_clouds(ro, rd, c0, c1, jitter, tc);
+        // cirrus: behind the cumulus from below, in front of it from above
+        vec2 ci = sphere_hit(ro, rd, atm_a.x + CI_ALT);
+        float tci = rc < atm_a.x + CI_ALT ? ci.y : ci.x;
+        if (tci > 0.0 && tci < tb) {
+            vec4 c = cirrus(ro, rd, tci);
+            if (rc < atm_a.x + CI_ALT) cl = vec4(cl.rgb + cl.a * c.rgb, cl.a * (1.0 - c.a));
+            else cl = vec4(c.rgb + (1.0 - c.a) * cl.rgb, cl.a * (1.0 - c.a));
+            if (cl.a > 0.98) tc = tci;
+        }
+        if (cl.a < 0.995) split = clamp(tc, ta, tb);
+    }
+    vec3 L1, T1, L2, T2;
+    scatter(ro, rd, ta, split, L1, T1);
+    scatter(ro, rd, split, tb, L2, T2);
+    L = L1 + T1 * (cl.rgb + cl.a * L2);
+    T = T1 * cl.a * T2;
+}
+
+vec3 tonemap(vec3 L) {
+    return 1.0 - exp(-L * atm_cam.w);
+}
+
+// fraction of sunlight that gets through the clouds to the point p on the ground
+float cloud_shadow(vec3 p) {
+    vec3 l = atm_sun.xyz;
+    float mu = max(dot(normalize(p), l), 0.08);
+    float hp = length(p) - atm_a.x;
+    float od = 0.0;
+    for (int k = 0; k < 3; k++) {
+        float ht = 2.2 + float(k) * 1.6;
+        if (ht > hp) od += cloud_density(p + l * (ht - hp) / mu, 0.5);
+    }
+    return exp(-od * 3.5);
+}
+
+float ign(vec2 px) {
+    return fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
+}
+"#;
+
+const VS: &str = r#"#version 100
+attribute vec2 in_pos;
+uniform vec4 rect;
+varying highp vec2 v_ndc;
+void main() {
+    vec2 p = mix(rect.xy, rect.zw, in_pos);
+    v_ndc = p;
+    gl_Position = vec4(p, 0.0, 1.0);
+}"#;
+
+const FS_MAIN: &str = r#"
+uniform vec4 view_f;   // forward, w: tan(fovy / 2)
+uniform vec4 view_r;   // right, w: aspect
+uniform vec4 view_u;   // up
+varying highp vec2 v_ndc;
+void main() {
+    vec3 rd = normalize(view_f.xyz + view_r.xyz * v_ndc.x * view_f.w * view_r.w + view_u.xyz * v_ndc.y * view_f.w);
+    vec3 ro = atm_cam.xyz;
+    vec2 g = sphere_hit(ro, rd, atm_a.x);
+    bool ground = g.y > 0.0 && g.x < 1e8;
+    if (ground && atm_mode.x > 0.5) discard;
+    float tmax = ground ? max(g.x, 0.0) : 1e9;
+    vec3 L, T;
+    render_ray(ro, rd, tmax, ign(gl_FragCoord.xy), L, T);
+    vec3 col = tonemap(L);
+    float tr = dot(T, vec3(0.333));
+    if (!ground) {
+        // the sun's disc, reddened by the air in front of it
+        float nu = dot(rd, atm_sun.xyz);
+        float disc = smoothstep(cos(atm_cl.z * 1.25), cos(atm_cl.z * 0.85), nu);
+        col += (1.0 - exp(-T * disc * atm_sun.w * 60.0)) * (1.0 - tr * 0.5);
+    }
+    col += (ign(gl_FragCoord.yx) - 0.5) / 255.0;
+    gl_FragColor = vec4(col, tr);
+}"#;
+
+#[repr(C)]
+struct SkyU {
+    rect: [f32; 4],
+    atmo: AtmoU,
+    view_f: [f32; 4],
+    view_r: [f32; 4],
+    view_u: [f32; 4],
+}
+
+pub struct Atmospheres {
+    pipeline: Pipeline,
+    vb: BufferId,
+    ib: BufferId,
+    weather: TextureId,
+    cnoise: TextureId,
+    luts: HashMap<usize, (AtmoParams, TextureId)>,
+}
+
+pub fn fs_header() -> String {
+    format!("#version 100\nprecision highp float;\n{GLSL}")
+}
+
+impl Atmospheres {
+    pub fn new() -> Self {
+        let ctx = unsafe { get_internal_gl() }.quad_context;
+        let mut uniforms = vec![UniformDesc::new("rect", UniformType::Float4)];
+        uniforms.extend(uniform_descs());
+        uniforms.extend(["view_f", "view_r", "view_u"].map(|n| UniformDesc::new(n, UniformType::Float4)));
+        let fs = format!("{}{FS_MAIN}", fs_header());
+        let shader = ctx
+            .new_shader(
+                ShaderSource::Glsl { vertex: VS, fragment: &fs },
+                ShaderMeta { images: IMAGES.iter().map(|s| s.to_string()).collect(), uniforms: UniformBlockLayout { uniforms } },
+            )
+            .unwrap_or_else(|e| panic!("atmosphere shader: {e:?}"));
+        let blend = BlendState::new(Equation::Add, BlendFactor::One, BlendFactor::Value(BlendValue::SourceAlpha));
+        let pipeline = ctx.new_pipeline(
+            &[BufferLayout::default()],
+            &[VertexAttribute::new("in_pos", VertexFormat::Float2)],
+            shader,
+            PipelineParams {
+                depth_test: Comparison::Always,
+                depth_write: false,
+                color_blend: Some(blend),
+                alpha_blend: Some(BlendState::new(Equation::Add, BlendFactor::Zero, BlendFactor::One)),
+                ..Default::default()
+            },
+        );
+        let verts: [f32; 8] = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0];
+        let idx: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let vb = ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(&verts));
+        let ib = ctx.new_buffer(BufferType::IndexBuffer, BufferUsage::Immutable, BufferSource::slice(&idx));
+        let tex = |ctx: &mut dyn RenderingBackend, data: &[u8], w: usize, h: usize, wrap: TextureWrap| {
+            ctx.new_texture_from_data_and_format(
+                data,
+                TextureParams {
+                    width: w as u32,
+                    height: h as u32,
+                    format: TextureFormat::RGBA8,
+                    wrap,
+                    min_filter: FilterMode::Linear,
+                    mag_filter: FilterMode::Linear,
+                    ..Default::default()
+                },
+            )
+        };
+        let t0 = std::time::Instant::now();
+        let (noise, weather) = std::thread::scope(|s| {
+            let n = s.spawn(cloud_noise);
+            let w = weather_map();
+            (n.join().unwrap(), w)
+        });
+        if std::env::var("VIEWER_DEBUG").is_ok() {
+            eprintln!("cloud noise + weather in {:.2} s", t0.elapsed().as_secs_f64());
+        }
+        let cnoise = tex(ctx, &noise, 512, 512, TextureWrap::Clamp);
+        let weather = tex(ctx, &weather, WEATHER_W, WEATHER_H, TextureWrap::Repeat);
+        Self { pipeline, vb, ib, weather, cnoise, luts: HashMap::new() }
+    }
+
+    /// This frame's atmosphere of body `id`. `cam_rel` = camera − body centre [m],
+    /// `sun` = direction to the sun from the body.
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame(&mut self, id: BodyId, b: &CelestialBody, cam_rel: DVec3, rot: DQuat, sun: DVec3, sun_visible: f32, sun_ang_radius: f64, time: f64, view: &View) -> Option<AtmoFrame> {
+        if !self.luts.contains_key(&id.0) {
+            let p = AtmoParams::of(b)?;
+            let lut = transmittance_lut(&p);
+            let ctx = unsafe { get_internal_gl() }.quad_context;
+            let t = ctx.new_texture_from_data_and_format(
+                &lut,
+                TextureParams {
+                    width: LUT_W as u32,
+                    height: LUT_H as u32,
+                    format: TextureFormat::RGBA8,
+                    wrap: TextureWrap::Clamp,
+                    min_filter: FilterMode::Linear,
+                    mag_filter: FilterMode::Linear,
+                    ..Default::default()
+                },
+            );
+            self.luts.insert(id.0, (p, t));
+        }
+        let (p, lut) = *self.luts.get(&id.0)?;
+        let c = cam_rel / 1000.0;
+        let inv = rot.conjugate();
+        let (bx, by, bz) = (inv.rotate(DVec3::X), inv.rotate(DVec3::Y), inv.rotate(DVec3::Z));
+        let body = Mat4::from_cols(
+            Vec4::new(bx.x as f32, bx.y as f32, bx.z as f32, 0.0),
+            Vec4::new(by.x as f32, by.y as f32, by.z as f32, 0.0),
+            Vec4::new(bz.x as f32, bz.y as f32, bz.z as f32, 0.0),
+            Vec4::new(0.0, 0.0, 0.0, 1.0),
+        );
+        let coverage = std::env::var("VIEWER_CLOUDS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+        let u = AtmoU {
+            a: [p.ground, p.top, p.h_r, p.h_m],
+            ray: [p.rayleigh[0], p.rayleigh[1], p.rayleigh[2], p.mie_g],
+            mie: [p.mie_scat[0], p.mie_scat[1], p.mie_scat[2], coverage],
+            mext: [p.mie_ext[0], p.mie_ext[1], p.mie_ext[2], 0.0],
+            oz: [p.ozone[0], p.ozone[1], p.ozone[2], if p.clouds && coverage > 0.0 { 1.0 } else { 0.0 }],
+            cam: [c.x as f32, c.y as f32, c.z as f32, p.exposure],
+            sun: [sun.x as f32, sun.y as f32, sun.z as f32, sun_visible],
+            body,
+            cl: [(time.rem_euclid(864_000.0)) as f32, 2.0 * (view.fovy * 0.5).tan() / window::screen_size().1, sun_ang_radius as f32, 0.0],
+            mode: [0.0; 4],
+        };
+        Some(AtmoFrame { u, images: [lut, self.weather, self.cnoise], params: p })
+    }
+
+    /// Draw the sky / atmosphere over what is on screen: rgb + dst × transmittance.
+    /// `skip_ground`: rays that hit the planet are left to the LOD globe.
+    /// `extent`: angular radius of the atmosphere seen from the camera (None = fills the view).
+    pub fn draw(&self, f: &AtmoFrame, view: &View, skip_ground: bool, center: Option<(DVec3, f64)>) {
+        let ctx = unsafe { get_internal_gl() }.quad_context;
+        let (w, h) = window::screen_size();
+        let aspect = w / h;
+        let tan = (view.fovy * 0.5).tan();
+        // screen rectangle that holds the atmosphere's disc
+        let mut rect = [-1.0f32, -1.0, 1.0, 1.0];
+        if let Some((dir, ang)) = center {
+            let z = dir.dot(view.forward);
+            if z > 0.2 && ang < 0.6 {
+                let (x, y) = (dir.dot(view.right) / z, dir.dot(view.up) / z);
+                let r = ang.tan() / z.powi(2).max(0.2) * 1.15 + 0.01;
+                let (tx, ty) = ((tan * aspect) as f64, tan as f64);
+                rect = [((x - r) / tx) as f32, ((y - r) / ty) as f32, ((x + r) / tx) as f32, ((y + r) / ty) as f32];
+                rect = rect.map(|v| v.clamp(-1.0, 1.0));
+                if rect[0] >= rect[2] || rect[1] >= rect[3] {
+                    return;
+                }
+            }
+        }
+        let mut u = f.u;
+        u.mode[0] = if skip_ground { 1.0 } else { 0.0 };
+        let v4 = |d: DVec3, w: f32| [d.x as f32, d.y as f32, d.z as f32, w];
+        let su = SkyU { rect, atmo: u, view_f: v4(view.forward, tan), view_r: v4(view.right, aspect), view_u: v4(view.up, 0.0) };
+        ctx.begin_default_pass(PassAction::Nothing);
+        ctx.apply_pipeline(&self.pipeline);
+        ctx.apply_bindings(&Bindings { vertex_buffers: vec![self.vb], index_buffer: self.ib, images: f.images.to_vec() });
+        ctx.apply_uniforms(UniformsSource::table(&su));
+        ctx.draw(0, 6, 1);
+        ctx.end_render_pass();
+    }
+}
+
+impl AtmoU {
+    pub fn zeroed() -> Self {
+        AtmoU {
+            a: [1.0, 2.0, 1.0, 1.0],
+            ray: [0.0; 4],
+            mie: [0.0; 4],
+            mext: [0.0; 4],
+            oz: [0.0; 4],
+            cam: [0.0, 0.0, 0.0, 1.0],
+            sun: [0.0; 4],
+            body: Mat4::IDENTITY,
+            cl: [0.0; 4],
+            mode: [0.0; 4],
+        }
+    }
+}

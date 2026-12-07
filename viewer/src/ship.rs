@@ -118,7 +118,7 @@ varying lowp vec4 color;
 varying highp vec3 vnormal;
 varying highp vec3 vpos;
 uniform vec3 sun_dir;
-uniform float sun_light;
+uniform vec3 sun_light;
 uniform vec3 ambient;
 uniform vec3 fill_dir;
 uniform vec3 fill_color;
@@ -126,11 +126,11 @@ void main() {
     vec3 n = normalize(vnormal);
     vec3 v = normalize(-vpos);
     if (dot(n, v) < 0.0) n = -n; // two-sided (nozzle interior)
-    float d = max(dot(n, sun_dir), 0.0) * sun_light;
+    vec3 d = max(dot(n, sun_dir), 0.0) * sun_light;
     vec3 h = normalize(sun_dir + v);
-    float spec = pow(max(dot(n, h), 0.0), 40.0) * sun_light * color.a;
+    vec3 spec = pow(max(dot(n, h), 0.0), 40.0) * sun_light * color.a;
     vec3 fill = fill_color * max(dot(n, fill_dir), 0.0);
-    vec3 c = color.rgb * (ambient + fill + d * 1.1) + vec3(spec * 0.6);
+    vec3 c = color.rgb * (ambient + fill + d * 1.1) + spec * 0.6;
     gl_FragColor = vec4(c, 1.0);
 }"#;
 
@@ -226,7 +226,7 @@ impl ShipModel {
                 pipeline_params: PipelineParams { depth_test: Comparison::LessOrEqual, depth_write: true, ..Default::default() },
                 uniforms: vec![
                     UniformDesc::new("sun_dir", UniformType::Float3),
-                    UniformDesc::new("sun_light", UniformType::Float1),
+                    UniformDesc::new("sun_light", UniformType::Float3),
                     UniformDesc::new("ambient", UniformType::Float3),
                     UniformDesc::new("fill_dir", UniformType::Float3),
                     UniformDesc::new("fill_color", UniformType::Float3),
@@ -253,7 +253,7 @@ impl ShipModel {
 
     /// Draw at true scale; `cam` is the camera position in the vessel's frame.
     /// `fill`: light reflected from the planet below (direction toward it, colour).
-    pub fn draw(&mut self, v: &Vessel, cam: DVec3, sun_dir: DVec3, sun_light: f32, ambient: Vec3, fill: (DVec3, Vec3)) {
+    pub fn draw(&mut self, v: &Vessel, cam: DVec3, sun_dir: DVec3, sun_light: Vec3, ambient: Vec3, fill: (DVec3, Vec3)) {
         let q = v.body.orientation;
         let origin = v.body.point_to_world(DVec3::ZERO) - cam;
         let place = |b: &Builder, mesh: &mut Mesh| {

@@ -41,7 +41,8 @@ orbits the ship.
 | ![map](docs/map.jpg) Map view: the orange line is the ship's predicted **N-body** trajectory, computed in a background thread | ![system](docs/system.jpg) The inner solar system at J2000 |
 | ![earth](docs/earth_500m.jpg) Madagascar from 400 km with the 500 m Earth dataset | ![moon](docs/moon_landed.jpg) Landed on LOLA terrain |
 | ![mars](docs/mars.jpg) Mars from 195 km: MOLA elevation with the thin CO₂ atmosphere | ![jupiter](docs/jupiter.jpg) Jupiter and the Galilean moons |
-| ![saturn](docs/saturn.jpg) Saturn's rings, with the planet's shadow | |
+| ![clouds](docs/clouds_orbit.jpg) Procedural volumetric clouds from 4000 km | ![clouds low](docs/clouds_low.jpg) Trade-wind cumulus and the scattering limb from 200 km |
+| ![sunset](docs/sunset.jpg) Sunset on the ground: the reddened sun lights the ship | ![saturn](docs/saturn.jpg) Saturn's rings, with the planet's shadow |
 
 ### Real-world data
 
@@ -122,8 +123,23 @@ the detail is the same at every distance. Patches are built on worker threads wi
 stored relative to the patch centre, and have skirts so no cracks show between levels. Below the data
 resolution, terrain gets fractal detail that scales with the real slope, and the same height function
 is used by the physics, so what you see is what you land on. The fragment shader adds a tiling detail
-texture, sun glint and depth colour on water, city lights at night, and aerial perspective from the
-real scale height of each atmosphere.
+texture, sun glint and depth colour on water, and city lights at night.
+
+**Atmospheres** are physically based single scattering (Rayleigh, Mie and, on Earth, ozone) with the
+real scale heights of each body, plus an approximation of multiple scattering. Sunlight is attenuated
+through a per-body transmittance table, so sunsets turn orange and the ship is lit by the reddened
+sun. The same code draws the sky from the ground, the glowing limb from orbit, haze over distant
+terrain, and the halo around other planets (Mars is butterscotch, Titan orange, Neptune blue).
+
+**Clouds** are procedural and volumetric, in the style of Blackrack's *Volumetric Clouds* for KSP. They
+do not use real weather data. A generated weather map gives coverage and cloud type from a latitude
+climate model (equatorial convergence zone, dry subtropics, mid-latitude storm tracks, polar cloud) plus
+spiral storm systems. A 3-D Perlin–Worley noise texture shapes cumulus, stratus and towering
+cumulonimbus inside a 1.4–10 km shell, with a cirrus sheet above. Each pixel ray-marches the shell and
+light-marches toward the sun, using a dual-lobe phase function, multiple-scattering octaves and a
+"powder" term for dark bases and bright silver edges. Clouds cast shadows on the ground and drift with
+latitude-dependent winds. Detail fades with pixel size, so clouds stay smooth from high orbit and
+billowy up close. Set `VIEWER_CLOUDS=0` to turn clouds off, or for example `1.5` for more cloud.
 
 ## KSP problems and how this core fixes them
 

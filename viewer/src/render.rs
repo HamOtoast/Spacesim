@@ -193,27 +193,6 @@ void main() {
     gl_FragColor = vec4(c, 1.0);
 }"#;
 
-/// Additive atmosphere shell (world-space normals).
-const ATMO_FRAG: &str = r#"#version 100
-precision highp float;
-varying highp vec2 uv;
-varying lowp vec4 color;
-varying highp vec3 vnormal;
-varying highp vec3 vpos;
-uniform vec3 sun_dir;
-uniform vec3 atmo_color;
-void main() {
-    vec3 n = normalize(vnormal);
-    vec3 v = normalize(-vpos);
-    float ndv = abs(dot(n, v));
-    float s = dot(n, sun_dir);
-    float lit = smoothstep(-0.3, 0.3, s);
-    float rim = pow(1.0 - ndv, 8.0);
-    float sunset = smoothstep(-0.3, 0.0, s) * smoothstep(0.35, 0.0, s);
-    vec3 col = mix(atmo_color, vec3(1.0, 0.45, 0.2), sunset * 0.6);
-    gl_FragColor = vec4(col * lit, clamp(rim * lit, 0.0, 1.0) * color.a);
-}"#;
-
 const SKY_FRAG: &str = r#"#version 100
 precision highp float;
 varying highp vec2 uv;
@@ -323,9 +302,6 @@ struct PlanetVis {
     id: BodyId,
     sphere: SphereMesh,
     material: Material,
-    shell: Option<SphereMesh>,
-    /// Visible thickness of the atmosphere glow [m].
-    shell_height: f64,
     rings: Option<Mesh>,
     flags: Vec4,
     atmo_color: Vec3,
@@ -354,7 +330,6 @@ pub struct FrameInfo {
 
 pub struct Renderer {
     planets: Vec<PlanetVis>,
-    atmo_mat: Material,
     sky_mat: Material,
     ring_mat: Material,
     sky: SphereMesh,
@@ -383,30 +358,9 @@ fn planet_material(normal: &Texture2D, night: &Texture2D) -> Material {
     m
 }
 
-/// Altitude at which pressure falls to 1e-4 of the reference: the visible glow.
-fn glow_height(b: &CelestialBody) -> f64 {
-    let Some(a) = &b.atmosphere else { return 0.0 };
-    let target = a.surface_pressure.min(1.0e5) * 1e-4;
-    let (mut lo, mut hi) = (0.0, a.top_altitude);
-    for _ in 0..50 {
-        let mid = 0.5 * (lo + hi);
-        if a.sample(mid).pressure > target { lo = mid } else { hi = mid }
-    }
-    lo.max(b.radius * 0.004)
-}
 
 impl Renderer {
     pub fn new(sys: &StarSystem, dir: Option<&Path>) -> Self {
-        let blend_add = BlendState::new(Equation::Add, BlendFactor::Value(BlendValue::SourceAlpha), BlendFactor::One);
-        let atmo_mat = load_material(
-            ShaderSource::Glsl { vertex: VERTEX, fragment: ATMO_FRAG },
-            MaterialParams {
-                pipeline_params: PipelineParams { depth_test: Comparison::LessOrEqual, depth_write: false, color_blend: Some(blend_add), ..Default::default() },
-                uniforms: vec![UniformDesc::new("sun_dir", UniformType::Float3), UniformDesc::new("atmo_color", UniformType::Float3)],
-                ..Default::default()
-            },
-        )
-        .expect("atmosphere shader");
         let sky_mat = load_material(
             ShaderSource::Glsl { vertex: VERTEX, fragment: SKY_FRAG },
             MaterialParams {
@@ -464,11 +418,8 @@ impl Renderer {
                 if i == 0 { 1.0 } else { 0.0 },
                 if night.is_some() { 1.0 } else { 0.0 },
                 0.0,
-                match &b.atmosphere {
-                    // thin atmospheres barely haze the limb
-                    Some(a) => (a.surface_pressure / 5_000.0).clamp(0.15, 1.0) as f32,
-                    None => 0.0,
-                },
+                // > 0: soft terminator; the haze itself is drawn by the atmosphere pass
+                if b.atmosphere.is_some() { 0.001 } else { 0.0 },
             );
             // macroquad allows only 32 pipelines: bodies without their own
             // extra textures share one material (uniforms are per draw call)
@@ -480,15 +431,12 @@ impl Renderer {
             };
             let (nlat, nlon) = if b.terrain.is_some() || b.radius > 2.0e7 { (160, 320) } else { (64, 128) };
             let sphere = SphereMesh::new(nlat, nlon, Some(b), Some(texture));
-            let shell = b.atmosphere.as_ref().filter(|_| i != 0).map(|_| SphereMesh::new(48, 96, None, None));
             let rings = if lname == "saturn" { load("saturn_rings.png").map(ring_mesh) } else { None };
             let atmo_color = b.atmosphere.as_ref().map_or(Vec3::ZERO, |a| vec3(a.color[0], a.color[1], a.color[2]));
             planets.push(PlanetVis {
                 id: BodyId(i),
                 sphere,
                 material,
-                shell,
-                shell_height: glow_height(b),
                 rings,
                 flags,
                 atmo_color,
@@ -498,13 +446,14 @@ impl Renderer {
         }
         let sky_tex = load("stars.jpg").unwrap_or_else(|| assets::solid(0.0, 0.0, 0.0));
         let sky = SphereMesh::new(32, 64, None, Some(sky_tex));
-        Self { planets, atmo_mat, sky_mat, ring_mat, sky, have_real_data, _shared_textures: vec![black, flat_normal] }
+        Self { planets, sky_mat, ring_mat, sky, have_real_data, _shared_textures: vec![black, flat_normal] }
     }
 
     /// Pass A: sky and all bodies in scaled space, then unresolved dots and the
     /// sun. `cam` is the camera position relative to `frame`.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_scaled(&mut self, sys: &StarSystem, frame: BodyId, cam: DVec3, t: UniversalTime, view: &View, sky: &Sky) -> FrameInfo {
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_scaled(&mut self, sys: &StarSystem, frame: BodyId, cam: DVec3, t: UniversalTime, view: &View, sky: &Sky, atmos: &mut crate::atmo::Atmospheres) -> FrameInfo {
         let (sky_tint, star_brightness) = (sky.zenith, sky.stars);
         clear_background(sky_tint);
         let body_pos = sys.positions_relative_to(frame, t);
@@ -585,17 +534,19 @@ impl Renderer {
                 gl_use_material(&self.ring_mat);
                 draw_mesh(rings);
             }
-            if let Some(shell) = &mut p.shell {
-                let inside = d < cb.radius + p.shell_height;
-                if !inside {
-                    shell.update(center, cb.radius + p.shell_height, k, rot, 255, false);
-                    self.atmo_mat.set_uniform("sun_dir", to_vec3(to_sun));
-                    self.atmo_mat.set_uniform("atmo_color", p.atmo_color);
-                    gl_use_material(&self.atmo_mat);
-                    draw_mesh(&shell.mesh);
+            gl_use_default_material();
+            // physical atmosphere (and clouds) over the sphere; the LOD globe's is drawn in pass B
+            if !globe_here && cb.atmosphere.is_some() {
+                let sun_ang = sys.body(StarSystem::ROOT).radius / (body_pos[0] - body_pos[p.id.0]).length();
+                let vis = 1.0;
+                if let Some(f) = atmos.frame(p.id, cb, -d_vec, rot, to_sun, vis, sun_ang, t.as_f64(), view) {
+                    let ang = ((f.params.top as f64 * 1000.0) / d).min(1.0).asin();
+                    if ang * view.focal_px() as f64 > 1.5 {
+                        unsafe { get_internal_gl() }.flush();
+                        atmos.draw(&f, view, false, Some((d_vec / d, ang)));
+                    }
                 }
             }
-            gl_use_default_material();
         }
         gl_use_default_material();
         set_default_camera();

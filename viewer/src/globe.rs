@@ -343,10 +343,6 @@ struct BodyGlobe {
 
 #[derive(Clone, Copy)]
 struct Shading {
-    /// Extinction per metre at the surface, per colour channel.
-    beta: [f32; 3],
-    scale_height: f32,
-    atmo_color: [f32; 3],
     ocean: bool,
 }
 
@@ -357,10 +353,8 @@ struct Uniforms {
     uv_xform: [f32; 4],
     node_center: [f32; 4],
     sun_dir: [f32; 4],
-    atmo: [f32; 4],
-    scatter: [f32; 4],
     flags: [f32; 4],
-    haze_col: [f32; 4],
+    atm: crate::atmo::AtmoU,
 }
 
 pub struct Globes {
@@ -376,17 +370,7 @@ pub struct Globes {
 }
 
 fn shading(b: &CelestialBody) -> Shading {
-    let (beta0, h) = match b.name.as_str() {
-        "Earth" => (1.5e-5, 8_000.0),
-        "Mars" => (4.0e-5, 11_100.0),
-        "Titan" => (1.2e-4, 40_000.0),
-        "Venus" => (6.0e-4, 15_900.0),
-        _ => (0.0, 10_000.0),
-    };
-    let c = b.atmosphere.as_ref().map_or([0.0; 3], |a| a.color);
-    let m = c[0].max(c[1]).max(c[2]).max(1e-3);
-    let beta = [0, 1, 2].map(|i| (beta0 * (0.45 + 0.9 * (c[i] / m) as f64)) as f32);
-    Shading { beta, scale_height: h as f32, atmo_color: c, ocean: b.ocean }
+    Shading { ocean: b.ocean }
 }
 
 const VS: &str = r#"#version 100
@@ -421,8 +405,7 @@ void main() {
     v_nbf = in_normal;
 }"#;
 
-const FS: &str = r#"#version 100
-precision highp float;
+const FS: &str = r#"
 varying highp vec3 v_world;
 varying highp vec3 v_normal;
 varying highp vec3 v_up;
@@ -435,10 +418,7 @@ uniform sampler2D tex;
 uniform sampler2D night;
 uniform sampler2D detail;
 uniform vec4 sun_dir;   // xyz world, w: sun visible (eclipse) 0..1
-uniform vec4 atmo;      // rgb haze colour, w: scale height
-uniform vec4 scatter;   // rgb extinction per metre at the surface, w: camera altitude
 uniform vec4 flags;     // x: night lights, y: ocean, z: has atmosphere, w: metres per pixel per metre of distance
-uniform vec4 haze_col;  // rgb: horizon haze colour (matches the sky)
 
 // tiling noise, triplanar in body-fixed axes; one repeat per `scale` metres
 float tri(vec3 p, vec3 w, float scale) {
@@ -474,14 +454,29 @@ void main() {
         water = smoothstep(-1.0, 3.0, depth);
     }
     float geo = dot(up, l);
-    float term = flags.z > 0.5 ? smoothstep(-0.06, 0.10, geo) : smoothstep(-0.01, 0.01, geo);
-    // bump-like shading from the same detail (sun-facing side of the noise brighter)
-    float lambert = max(dot(n, l), 0.0) * term * sun_dir.w * (1.0 + dsum * 0.8);
-    vec3 c = albedo * (0.004 + 1.12 * lambert);
-    // sun glint on water
     vec3 hv = normalize(l + v);
     float nh = max(dot(up, hv), 0.0);
-    c += vec3(1.0, 0.92, 0.8) * water * (pow(nh, 300.0) * 1.1 + pow(nh, 30.0) * 0.05) * term * sun_dir.w;
+    float glint = water * (pow(nh, 300.0) * 1.1 + pow(nh, 30.0) * 0.05);
+    vec3 c;
+    vec3 L = vec3(0.0), T = vec3(1.0);
+    if (flags.z > 0.5) {
+        // sunlight through the air (and the clouds), sky light, then the air between us and the ground
+        vec3 ro = atm_cam.xyz;
+        vec3 rd = normalize(v_world);
+        float dk = length(v_world) * 0.001;
+        vec3 p = ro + rd * dk;
+        vec3 sunc = sun_trans(p) * 1.25;
+        if (atm_oz.w > 0.5) sunc *= cloud_shadow(p);
+        float lambert = max(dot(n, l), 0.0) * (1.0 + dsum * 0.8);
+        float day = smoothstep(-0.15, 0.35, geo) * sun_dir.w;
+        vec3 sky = atm_ray.rgb / max(atm_ray.b, 1e-6) * 0.07 * day + 0.002;
+        c = albedo * (sunc * lambert + sky * (0.6 + 0.4 * max(dot(n, up), 0.0))) + sunc * glint;
+        render_ray(ro, rd, dk, ign(gl_FragCoord.xy), L, T);
+    } else {
+        float term = smoothstep(-0.01, 0.01, geo);
+        float lambert = max(dot(n, l), 0.0) * term * sun_dir.w * (1.0 + dsum * 0.8);
+        c = albedo * (0.004 + 1.12 * lambert) + vec3(1.0, 0.92, 0.8) * glint * term * sun_dir.w;
+    }
     // city lights
     if (flags.x > 0.5) {
         vec3 bf = normalize(v_bf);
@@ -489,19 +484,7 @@ void main() {
         vec3 lights = texture2D(night, nuv).rgb;
         c += vec3(1.0, 0.78, 0.5) * lights * lights * 1.4 * (1.0 - smoothstep(-0.10, 0.03, geo));
     }
-    // aerial perspective: optical depth of an exponential atmosphere along the view ray
-    if (flags.z > 0.5) {
-        float H = atmo.w;
-        float hc = scatter.w;
-        float dh = hc - h;
-        float avg = abs(dh) > 1.0 ? H * (exp(-h / H) - exp(-max(hc, 0.0) / H)) / dh : exp(-h / H);
-        vec3 tau = scatter.rgb * dist * max(avg, 0.0);
-        vec3 tr = exp(-tau);
-        float sunlit = smoothstep(-0.18, 0.25, geo) * sun_dir.w;
-        float sunset = smoothstep(-0.18, 0.0, geo) * smoothstep(0.35, 0.02, geo);
-        vec3 haze = mix(haze_col.rgb, vec3(1.0, 0.5, 0.25) * dot(haze_col.rgb, vec3(0.33)), sunset * 0.5) * sunlit;
-        c = c * tr + haze * (1.0 - tr);
-    }
+    if (flags.z > 0.5) c = c * T + tonemap(L) + (ign(gl_FragCoord.yx) - 0.5) / 255.0;
     gl_FragColor = vec4(c, 1.0);
 }"#;
 
@@ -510,9 +493,9 @@ impl Globes {
         let ctx = unsafe { get_internal_gl() }.quad_context;
         let shader = ctx
             .new_shader(
-                ShaderSource::Glsl { vertex: VS, fragment: FS },
+                ShaderSource::Glsl { vertex: VS, fragment: &format!("{}{FS}", crate::atmo::fs_header()) },
                 ShaderMeta {
-                    images: vec!["tex".into(), "night".into(), "detail".into()],
+                    images: ["tex", "night", "detail"].iter().chain(crate::atmo::IMAGES.iter()).map(|s| s.to_string()).collect(),
                     uniforms: UniformBlockLayout {
                         uniforms: vec![
                             UniformDesc::new("viewproj", UniformType::Mat4),
@@ -520,11 +503,11 @@ impl Globes {
                             UniformDesc::new("uv_xform", UniformType::Float4),
                             UniformDesc::new("node_center", UniformType::Float4),
                             UniformDesc::new("sun_dir", UniformType::Float4),
-                            UniformDesc::new("atmo", UniformType::Float4),
-                            UniformDesc::new("scatter", UniformType::Float4),
                             UniformDesc::new("flags", UniformType::Float4),
-                            UniformDesc::new("haze_col", UniformType::Float4),
-                        ],
+                        ]
+                        .into_iter()
+                        .chain(crate::atmo::uniform_descs())
+                        .collect(),
                     },
                 },
             )
@@ -604,7 +587,8 @@ impl Globes {
     /// Draw the body's surface in the true-scale pass. `rel` = body centre − camera
     /// (world axes), `rot` = body orientation, `sun_dir` = world direction to the sun.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, id: BodyId, b: &CelestialBody, rel: DVec3, rot: DQuat, sun_dir: DVec3, sun_visible: f32, view: &View) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&mut self, id: BodyId, b: &CelestialBody, rel: DVec3, rot: DQuat, sun_dir: DVec3, sun_visible: f32, view: &View, atmo: Option<&crate::atmo::AtmoFrame>) {
         self.frame += 1;
         let frame = self.frame;
         // results from the workers
@@ -765,15 +749,17 @@ impl Globes {
             let (bx, by, bz) = (rot.rotate(DVec3::X), rot.rotate(DVec3::Y), rot.rotate(DVec3::Z));
             [bx, by, bz]
         };
-        let cam_alt = (cam_r - radius) as f32;
+        let (atm, atm_images) = match atmo {
+            Some(f) => (f.u, f.images),
+            None => (crate::atmo::AtmoU::zeroed(), [self.black; 3]),
+        };
         let p = g.params;
         let flags = [
             if g.night.is_some() { 1.0 } else { 0.0 },
             if p.ocean { 1.0 } else { 0.0 },
-            if p.beta[1] > 0.0 { 1.0 } else { 0.0 },
+            if atmo.is_some() { 1.0 } else { 0.0 },
             (1.0 / focal) as f32,
         ];
-        let hz = haze_color(p.atmo_color);
         let night = g.night.unwrap_or(black);
         let detail = self.detail;
         let color_levels = match &g.imagery {
@@ -841,12 +827,10 @@ impl Globes {
                 uv_xform: uv,
                 node_center: [patch.center.x as f32, patch.center.y as f32, patch.center.z as f32, 0.0],
                 sun_dir: [sun_dir.x as f32, sun_dir.y as f32, sun_dir.z as f32, sun_visible],
-                atmo: [p.atmo_color[0], p.atmo_color[1], p.atmo_color[2], p.scale_height],
-                scatter: [p.beta[0], p.beta[1], p.beta[2], cam_alt],
                 flags,
-                haze_col: [hz[0], hz[1], hz[2], 0.0],
+                atm,
             };
-            ctx.apply_bindings(&Bindings { vertex_buffers: vec![patch.vb], index_buffer: self.ib, images: vec![tex, night, detail] });
+            ctx.apply_bindings(&Bindings { vertex_buffers: vec![patch.vb], index_buffer: self.ib, images: vec![tex, night, detail, atm_images[0], atm_images[1], atm_images[2]] });
             ctx.apply_uniforms(UniformsSource::table(&u));
             ctx.draw(0, (N * N * 6 + 4 * N * 6) as i32, 1);
         }
@@ -933,10 +917,6 @@ impl Globes {
     }
 }
 
-/// Colour of the haze at the horizon (also the sky's horizon colour).
-pub fn haze_color(atmo: [f32; 3]) -> [f32; 3] {
-    [0, 1, 2].map(|i| atmo[i] * 0.55 + [0.88, 0.9, 0.97][i] * 0.45 * (atmo[0] + atmo[1] + atmo[2]).min(1.0))
-}
 
 /// 256² tiling fractal noise (R), mipmapped, repeat-wrapped.
 fn detail_texture(ctx: &mut dyn RenderingBackend) -> TextureId {
