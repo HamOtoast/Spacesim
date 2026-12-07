@@ -139,7 +139,10 @@ texture, sun glint and depth colour on water, and city lights at night.
 real scale heights of each body, plus an approximation of multiple scattering. Sunlight is attenuated
 through a per-body transmittance table, so sunsets turn orange and the ship is lit by the reddened
 sun. The same code draws the sky from the ground, the glowing limb from orbit, haze over distant
-terrain, and the halo around other planets (Mars is butterscotch, Titan orange, Neptune blue).
+terrain, and the halo around other planets (Mars is butterscotch, Titan orange, Neptune blue). The lit
+ground and the light scattered by the air go through the same tone curve, so bright desert under blue
+haze rolls off naturally instead of clipping to pink, and the mosaic's land colours are nudged slightly
+toward the less saturated tones of real photos taken through the whole atmosphere.
 
 **Clouds** are procedural and volumetric, in the style of Blackrack's *Volumetric Clouds* for KSP. They
 do not use real weather data. A generated weather map gives coverage and cloud type from a latitude

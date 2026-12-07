@@ -792,6 +792,8 @@ void render_ray(vec3 ro, vec3 rd, float tmax, float jitter, out vec3 L, out vec3
     T = T1 * cl.a * T2;
 }
 
+// ground albedo (imagery, display-referred) -> radiance on the tone curve's scale
+#define GROUND_K 1.35
 vec3 tonemap(vec3 L) {
     return 1.0 - exp(-L * atm_cam.w);
 }
@@ -856,7 +858,7 @@ void main() {
         float day = smoothstep(-0.15, 0.35, geo) * atm_sun.w;
         vec3 sky = atm_ray.rgb / max(atm_ray.b, 1e-6) * 0.07 * day + 0.002;
         vec3 gc = vec3(0.067, 0.122, 0.224) * (sun_trans(p) * 1.25 * max(geo, 0.0) + sky);
-        col = tonemap(L) + gc * T;
+        col = tonemap(L + gc * T * GROUND_K);
         tr = 0.0;
     }
     if (!ground) {

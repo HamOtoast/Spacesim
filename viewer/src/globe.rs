@@ -446,6 +446,10 @@ void main() {
     float d3 = (tri(v_detail, tw, 4.0) - 0.5) * (1.0 - smoothstep(0.1, 0.6, foot));
     float dsum = (d1 * 0.5 + d2 * 0.6 + d3 * 0.55) * land;
     albedo *= 1.0 + dsum;
+    // the mosaic's land is a touch over-saturated and magenta next to photos
+    // taken through the whole atmosphere: pull it towards a neutral tan
+    float lum = dot(albedo, vec3(0.3, 0.55, 0.15));
+    albedo = mix(albedo, vec3(lum) * vec3(1.05, 1.0, 0.88), 0.18 * land);
     float water = 0.0;
     if (flags.y > 0.5) {
         // open sea: deep water drawn here (the imagery only has the shallows)
@@ -487,7 +491,9 @@ void main() {
         vec3 lights = texture2D(night, nuv).rgb;
         c += vec3(1.0, 0.78, 0.5) * lights * lights * 1.4 * (1.0 - smoothstep(-0.10, 0.03, geo));
     }
-    if (flags.z > 0.5) c = c * T + tonemap(L) + (ign(gl_FragCoord.yx) - 0.5) / 255.0;
+    // ground and air through the same tone curve, so bright desert under blue
+    // haze rolls off together instead of clipping red and turning pink
+    if (flags.z > 0.5) c = tonemap(c * T * GROUND_K + L) + (ign(gl_FragCoord.yx) - 0.5) / 255.0;
     gl_FragColor = vec4(c, 1.0);
 }"#;
 
