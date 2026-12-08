@@ -890,7 +890,8 @@ float cloud_density(vec3 p, float fp) {
         float along = dot(bf, east);
         float roll = 0.5 + 0.5 * sin(across * 1.05 + 2.0 * nm.g);
         float st = noise3(vec3(along / 90.0, across / 14.0, 0.37)).r;
-        float org = mix(0.5, roll * 0.55 + st * 0.6, 1.0 - smoothstep(0.6, 3.0, fp));
+        // (rolls only hint at streets: at full strength they drew rows of dashes from orbit)
+        float org = mix(0.5, roll * 0.25 + st * 0.5 + 0.12, 1.0 - smoothstep(0.6, 3.0, fp));
         cell = mix(cell, small * 0.95 + org * 0.35 - 0.15, fw);
         // a sparse puff field's threshold sits in the noise's upper tail: a wide
         // stand-in spread puts far too much mass above it, and from orbit the
