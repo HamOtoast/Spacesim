@@ -231,3 +231,60 @@ impl Menu {
         action
     }
 }
+
+/// The "Graphics" button (top right, or F2) and its panel of quality presets.
+/// Returns true while the panel is open (the game ignores the mouse then).
+pub fn graphics_panel(open: &mut bool) -> bool {
+    let fs = (screen_height() / 50.0).clamp(14.0, 20.0);
+    let bw = fs * 7.5;
+    let gear = Rect::new(screen_width() - bw - 10.0, 30.0, bw, fs * 1.6);
+    if button(gear, "Graphics  [F2]", fs * 0.85) || is_key_pressed(KeyCode::F2) {
+        *open = !*open;
+    }
+    if !*open {
+        return false;
+    }
+    let g = crate::gfx::get();
+    let row = fs * 2.0;
+    let (w, h) = (fs * 27.0, row * 8.2);
+    let x = (screen_width() - w - 10.0).round();
+    let y = (gear.y + gear.h + 8.0).round();
+    draw_rectangle(x, y, w, h, BG);
+    draw_rectangle_lines(x, y, w, h, 1.5, EDGE);
+    draw_text("GRAPHICS", x + 14.0, y + fs * 1.5, fs * 1.1, ACCENT);
+    let pad = 14.0;
+    let mut cy = y + row;
+    let info = [
+        "clouds 1/4 res, half steps; no ground scatter",
+        "clouds 1/2 res, 3/4 steps; scatter nearby",
+        "clouds 1/2 res, full steps; full scatter",
+        "clouds full res, 1.5x steps; scatter farther",
+    ];
+    for (i, name) in crate::gfx::NAMES.iter().enumerate() {
+        let r = Rect::new(x + pad, cy, fs * 6.0, row * 0.8);
+        let on = g.preset == i;
+        if on {
+            draw_rectangle(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0, ACCENT);
+        }
+        if button(r, name, fs) {
+            crate::gfx::set_preset(i);
+        }
+        draw_text(info[i], r.x + r.w + 10.0, r.y + r.h * 0.5 + fs * 0.35, fs * 0.8, if on { TEXT } else { DIM });
+        cy += row;
+    }
+    cy += fs * 0.2;
+    let g = crate::gfx::get();
+    let lines = [
+        format!("Cloud resolution: 1/{} ({}x{} per pixel block)", g.cloud_k, g.cloud_k, g.cloud_k),
+        format!("Cloud steps: {:.0} %   Ground scatter: {:.0} %", g.cloud_steps * 100.0, g.scatter * 100.0),
+        format!("Terrain detail: split at {:.0} px", g.terrain_px),
+    ];
+    for l in &lines {
+        draw_text(l, x + pad, cy + fs, fs * 0.8, DIM);
+        cy += fs * 1.3;
+    }
+    if button(Rect::new(x + w - pad - fs * 6.0, y + h - row * 0.8 - 10.0, fs * 6.0, row * 0.8), "Close", fs) {
+        *open = false;
+    }
+    true
+}

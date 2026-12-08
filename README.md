@@ -35,6 +35,7 @@ orbits the ship.
 | L | teleport to a sunlit landing site on it (Kennedy, Tranquility Base and Gale crater when in daylight) |
 | Esc | menu: pick any body from a dropdown, type an orbit height and inclination, *Go to orbit*, *Land*, or quit |
 | H | help |
+| F2 or the *Graphics* button (top right) | graphics quality: Low / Medium / High / Ultra (cloud resolution and step count, ground scatter reach, terrain detail); remembered in `graphics.cfg`, or set with `VIEWER_GFX=low…ultra` |
 
 | | |
 |---|---|
@@ -159,7 +160,23 @@ each frame, with a different march jitter), and a full-resolution resolve blends
 reprojected for camera motion and clamped to the spread of the fresh samples nearby so moving clouds
 do not ghost. After four frames every pixel has its own full-resolution sample, so edges stay crisp,
 and the grain of a single 64-step march averages away. Upsampling and history never mix pixels on
-opposite sides of the horizon, which keeps the limb clean. Set `VIEWER_CLOUDS=0`
+opposite sides of the horizon, which keeps the limb clean.
+
+The weather **follows the terrain**: a climate map built at start-up from the elevation data gives
+each place its ground height, how hard the prevailing wind (trades, westerlies, polar easterlies) is
+pushed up or down its slopes, a rain shadow from high ground upwind, and aridity (subtropical
+continental interiors and rain shadows). Deserts like the Sahara, Arabia, the Kalahari, the Atacama and
+inland Australia stay mostly clear; windward slopes of the Andes, Himalaya and coastal ranges build
+heaped cloud while their lee sides clear; and over high ground (the Tibetan and Andean plateaus,
+the ice sheets) the cloud layer rides up instead of sitting inside the hills.
+
+Up close, cumulus are carved into rounded cauliflower lobes: the cloud body ramps in gently from rim
+to core, and Worley-noise spheres are eroded out of it with a narrow ramp, so each lobe has a crisp
+surface that the sun shades and the light march (starting 60 m out, jittered) shadows.
+
+Ground scatter (grass tufts, shrubs, acacias and rocks on Earth's land; rocks of several sizes on
+airless bodies) is placed on a globe-stable grid around the camera, on the same terrain the physics
+uses, lit with the ground's tone curve and casting sun-projected shadows. Set `VIEWER_CLOUDS=0`
 to turn clouds off, or for example `1.5` for more cloud. `VIEWER_CLOUD_RES` sets the fraction
 of pixels marched per frame along each axis (default `0.5`: one in four; `1` marches every pixel).
 

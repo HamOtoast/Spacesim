@@ -37,6 +37,16 @@ enum Kind {
 }
 
 fn layers(b: Biome) -> Vec<Layer> {
+    // the graphics setting scales how far out the scatter reaches
+    let reach = crate::gfx::get().scatter as f64;
+    let mut l = layers_base(b);
+    for x in &mut l {
+        x.radius *= reach;
+    }
+    l
+}
+
+fn layers_base(b: Biome) -> Vec<Layer> {
     match b {
         Biome::Savanna => vec![
             Layer { cell: 0.8, radius: 32.0, chance: 0.75, kind: Kind::Grass },
@@ -213,6 +223,8 @@ pub struct Scatter {
     meshes: Vec<Mesh>,
     /// body name, anchor (body-fixed, m)
     anchor: Option<(String, DVec3)>,
+    /// the scatter setting the meshes were built for
+    reach: f32,
     material: Material,
     /// cast shadows: blended (darkens what is under), no depth write
     shadow: Material,
@@ -315,7 +327,7 @@ impl Scatter {
             },
         )
         .expect("scatter shadow shader");
-        Scatter { meshes: vec![], anchor: None, material, shadow }
+        Scatter { meshes: vec![], anchor: None, reach: -1.0, material, shadow }
     }
 
     fn rebuild(&mut self, b: &CelestialBody, biome: Biome, anchor: DVec3, keep_out: Option<DVec3>) {
@@ -428,7 +440,8 @@ impl Scatter {
     /// `ship_bf`: the ship (body-fixed), kept clear of scatter. Call with a true-scale camera set.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(&mut self, b: &CelestialBody, cam_bf: DVec3, body_rel: DVec3, rot: DQuat, ship_bf: Option<DVec3>, sun_dir: DVec3, sun_light: Vec3, ambient: Vec3, exposure: Option<f32>) {
-        let Some(biome) = biome(b) else {
+        let reach = crate::gfx::get().scatter;
+        let Some(biome) = biome(b).filter(|_| reach > 0.0) else {
             self.anchor = None;
             return;
         };
@@ -439,12 +452,13 @@ impl Scatter {
             return;
         }
         let rebuild = match &self.anchor {
-            Some((name, a)) => name != &b.name || (*a - ground).length() > 6.0,
+            Some((name, a)) => name != &b.name || (*a - ground).length() > 6.0 || reach != self.reach,
             None => true,
         };
         if rebuild {
             self.rebuild(b, biome, ground, ship_bf);
             self.anchor = Some((b.name.clone(), ground));
+            self.reach = reach;
         }
         let Some((_, anchor)) = &self.anchor else { return };
         // body-fixed (anchor-relative) → world (camera-relative)

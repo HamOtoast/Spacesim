@@ -305,6 +305,144 @@ const WEATHER_H: usize = 512;
 /// Procedural weather (equirectangular, column 0 = 180° W):
 /// R: convective cloud coverage, G: cloud type (0 stratocumulus, 0.35 cumulus,
 /// 0.65 towering cumulus, 1 cumulonimbus), B: cirrus, A: frontal (altostratus) layer.
+const CLIMATE_W: usize = 2048;
+const CLIMATE_H: usize = 1024;
+
+/// Box blur of an equirectangular field, `r_km` wide on the ground (wider in
+/// longitude toward the poles), applied twice (≈ Gaussian).
+fn blur_eq(src: &[f32], r_km: f64) -> Vec<f32> {
+    let (w, h) = (CLIMATE_W, CLIMATE_H);
+    let dy = 20_015.0 / h as f64;
+    let mut a = src.to_vec();
+    let mut b = vec![0f32; w * h];
+    for _ in 0..2 {
+        // rows (wrapping in longitude)
+        for y in 0..h {
+            let lat = (0.5 - (y as f64 + 0.5) / h as f64) * std::f64::consts::PI;
+            let dx = 40_075.0 / w as f64 * lat.cos().max(0.02);
+            let r = ((r_km / dx).round() as usize).min(w / 2 - 1);
+            let row = &a[y * w..(y + 1) * w];
+            let mut acc: f64 = (0..=2 * r).map(|i| row[(i + w - r) % w] as f64).sum();
+            let n = (2 * r + 1) as f64;
+            for x in 0..w {
+                b[y * w + x] = (acc / n) as f32;
+                acc += row[(x + r + 1) % w] as f64 - row[(x + w - r) % w] as f64;
+            }
+        }
+        // columns (clamped at the poles)
+        let r = ((r_km / dy).round() as isize).max(0);
+        for x in 0..w {
+            let mut acc = 0f64;
+            let at = |y: isize| b[(y.clamp(0, h as isize - 1) as usize) * w + x] as f64;
+            for i in -r..=r {
+                acc += at(i);
+            }
+            let n = (2 * r + 1) as f64;
+            for y in 0..h as isize {
+                a[y as usize * w + x] = (acc / n) as f32;
+                acc += at(y + r + 1) - at(y - r);
+            }
+        }
+    }
+    a
+}
+
+/// How the ground shapes the weather, on a lat/lon grid (Earth only):
+/// R ground height under the clouds (0–6 km, smoothed), G orographic lift
+/// (0.5 = flat; above: wind blowing up a slope, below: down it), B aridity
+/// (subtropical continental interiors, rain shadows), A land fraction.
+fn climate_map(land: Option<&space_physics::terrain::Terrain>) -> Vec<u8> {
+    let (w, h) = (CLIMATE_W, CLIMATE_H);
+    let Some(t) = land else {
+        return [0u8, 128, 0, 0].repeat(w * h);
+    };
+    let lat_of = |y: usize| (0.5 - (y as f64 + 0.5) / h as f64) * std::f64::consts::PI;
+    let lon_of = |x: usize| ((x as f64 + 0.5) / w as f64 - 0.5) * std::f64::consts::TAU;
+    // ground height (0 at sea) and land mask
+    let rows: Vec<(Vec<f32>, Vec<f32>)> = std::thread::scope(|s| {
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
+        let hs: Vec<_> = (0..threads)
+            .map(|k| {
+                s.spawn(move || {
+                    (k..h)
+                        .step_by(threads)
+                        .map(|y| {
+                            let lat = lat_of(y);
+                            let mut e = vec![0f32; w];
+                            let mut l = vec![0f32; w];
+                            for x in 0..w {
+                                let lon = lon_of(x);
+                                let dir = DVec3::new(lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin());
+                                if t.water_depth(dir) <= 0.0 {
+                                    l[x] = 1.0;
+                                    e[x] = t.base_height(lat, lon).max(0.0) as f32;
+                                }
+                            }
+                            (y, e, l)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut all: Vec<(usize, Vec<f32>, Vec<f32>)> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        all.sort_by_key(|r| r.0);
+        all.into_iter().map(|r| (r.1, r.2)).collect()
+    });
+    let elev: Vec<f32> = rows.iter().flat_map(|r| r.0.iter().copied()).collect();
+    let landm: Vec<f32> = rows.iter().flat_map(|r| r.1.iter().copied()).collect();
+    let (elev_s, elev_g, cont, land_s) = std::thread::scope(|s| {
+        let a = s.spawn(|| blur_eq(&elev, 40.0));
+        let b = s.spawn(|| blur_eq(&elev, 25.0));
+        let c = s.spawn(|| blur_eq(&blur_eq(&landm, 250.0), 250.0));
+        let d = s.spawn(|| blur_eq(&landm, 20.0));
+        (a.join().unwrap(), b.join().unwrap(), c.join().unwrap(), d.join().unwrap())
+    });
+    // prevailing surface wind (east, north) by latitude: trades, westerlies, polar easterlies
+    let wind = |lat: f64| {
+        let u = -(3.0 * lat).cos();
+        let v = -0.25 * (2.0 * lat).sin() * if lat.abs() < 30f64.to_radians() { 1.0 } else { -1.0 };
+        (u, v)
+    };
+    let dy = 20_015_000.0 / h as f64;
+    let at = |f: &[f32], x: isize, y: isize| f[(y.clamp(0, h as isize - 1) as usize) * w + (x.rem_euclid(w as isize) as usize)];
+    let mut out = vec![0u8; w * h * 4];
+    out.chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        let lat = lat_of(y);
+        let dx = 40_075_000.0 / w as f64 * lat.cos().max(0.02);
+        let (u, v) = wind(lat);
+        let (yi, al) = (y as isize, lat.abs().to_degrees());
+        for x in 0..w {
+            let xi = x as isize;
+            let gx = (at(&elev_g, xi + 1, yi) - at(&elev_g, xi - 1, yi)) as f64 / (2.0 * dx);
+            let gy = (at(&elev_g, xi, yi - 1) - at(&elev_g, xi, yi + 1)) as f64 / (2.0 * dy);
+            let oro = ((u * gx + v * gy) * 150.0).clamp(-1.0, 1.0);
+            // rain shadow: highest ground up to ~800 km upwind, above this spot
+            let e0 = elev_g[y * w + x] as f64;
+            let mut up = 0f64;
+            for k in 1..=20 {
+                let d = k as f64 * 40_000.0;
+                let (sx, sy) = (-u * d / dx, v * d / dy);
+                up = up.max(at(&elev_g, xi + sx.round() as isize, yi + sy.round() as isize) as f64);
+            }
+            let l = land_s[y * w + x] as f64;
+            let shadow = ((up - e0 - 400.0) / 2500.0).clamp(0.0, 1.0) * l;
+            let c = cont[y * w + x] as f64;
+            let sub = (-((al - 24.0) / 9.0).powi(2)).exp();
+            let ss = |a: f64, b: f64, x: f64| {
+                let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            let arid = ((sub * ss(0.3, 0.85, c) * 1.25 + shadow * 0.9 + 0.3 * ss(0.75, 0.97, c) * (1.0 - sub)) * l.max(ss(0.3, 0.8, c))).clamp(0.0, 1.0);
+            let o = x * 4;
+            row[o] = ((elev_s[y * w + x] as f64 / 6000.0).clamp(0.0, 1.0) * 255.0) as u8;
+            row[o + 1] = ((0.5 + 0.5 * oro) * 255.0) as u8;
+            row[o + 2] = (arid * 255.0) as u8;
+            row[o + 3] = (l.clamp(0.0, 1.0) * 255.0) as u8;
+        }
+    });
+    out
+}
+
 fn weather_map(land: Option<&space_physics::terrain::Terrain>) -> Vec<u8> {
     // storm centres in the mid-latitudes (deterministic)
     let storms: Vec<([f64; 3], f64, f64)> = (0..18)
@@ -412,6 +550,7 @@ pub struct AtmoU {
     pub cl: [f32; 4],   // x: time [s], y: radians per pixel, z: sun angular radius, w: cloud buffer width
     pub cld: [f32; 4],  // cloud layer: base, top [km above ground], scale, kind (AtmoParams::cloud)
     pub mode: [f32; 4], // x: 1 = leave rays that hit the ground to the globe, y: cloud buffer height (0 = march here), zw: buffer / screen size
+    pub q: [f32; 4],    // quality: x cloud step multiplier
 }
 
 pub fn uniform_descs() -> Vec<UniformDesc> {
@@ -428,17 +567,18 @@ pub fn uniform_descs() -> Vec<UniformDesc> {
         f4("atm_cl"),
         f4("atm_cld"),
         f4("atm_mode"),
+        f4("atm_q"),
     ]
 }
 
 /// Texture samplers `GLSL` needs (bind in this order after a shader's own).
-pub const IMAGES: [&str; 4] = ["tlut", "weather", "cnoise", "ctex"];
+pub const IMAGES: [&str; 5] = ["tlut", "weather", "cnoise", "ctex", "wterr"];
 
 /// One body's atmosphere, ready to draw this frame.
 #[derive(Clone, Copy)]
 pub struct AtmoFrame {
     pub u: AtmoU,
-    pub images: [TextureId; 4],
+    pub images: [TextureId; 5],
     pub params: AtmoParams,
 }
 
@@ -447,6 +587,7 @@ uniform sampler2D tlut;
 uniform sampler2D weather;
 uniform sampler2D cnoise;
 uniform sampler2D ctex;
+uniform sampler2D wterr;
 uniform vec4 atm_a;
 uniform vec4 atm_ray;
 uniform vec4 atm_mie;
@@ -458,6 +599,7 @@ uniform mat4 atm_body;
 uniform vec4 atm_cl;
 uniform vec4 atm_cld;
 uniform vec4 atm_mode;
+uniform vec4 atm_q;
 
 const float PI = 3.14159265;
 const float E_SUN = 20.0;
@@ -471,6 +613,7 @@ const float CI_ALT = 11.5;
 #define SIGMA (7.0 / atm_cld.z)
 const int CL_STEPS = 96;      // from above the clouds
 const int CL_STEPS_MAX = 160;  // from under or inside them (long grazing paths)
+const int CL_STEPS_LOOP = 240; // loop bound: CL_STEPS_MAX at the Ultra step multiplier
 
 vec2 sphere_hit(vec3 ro, vec3 rd, float r) {
     float b = dot(ro, rd);
@@ -571,6 +714,15 @@ vec3 wind_pos(vec3 p) {
     return vec3(c * bf.x + s * bf.y, -s * bf.x + c * bf.y, bf.z);
 }
 
+// ground under body-fixed position g: climate_map (R ground height /6 km,
+// G orographic lift 0.5 = none, B aridity, A land)
+vec4 climate_at(vec3 g) {
+    vec3 n = normalize(g);
+    float lat = asin(clamp(n.z, -1.0, 1.0));
+    float lon = atan(n.y, n.x);
+    return texture2D(wterr, vec2(fract(lon / (2.0 * PI) + 0.5), 0.5 - lat / PI));
+}
+
 vec4 weather_at(vec3 bf) {
     vec3 n = normalize(bf);
     float lat = asin(clamp(n.z, -1.0, 1.0));
@@ -592,6 +744,9 @@ float soft_ramp(float x, float e0, float e1, float spread) {
 // 1 for view rays; 0 for sun rays, which reach a cloud's lit surface and see its
 // full density even where the view ray sees only an area average
 float cl_thin = 1.0;
+// march jitter, also used to offset the light march (fixed light steps drew
+// contour bands along the shading)
+float cl_jit = 0.5;
 // colour (linear albedo) of the cloud at the last cloud_density() sample
 vec3 cl_alb = vec3(1.0);
 
@@ -673,12 +828,27 @@ float cloud_density(vec3 p, float fp) {
     cl_alb = vec3(1.0);
     float h = length(p) - atm_a.x;
     if (h < CL_BOT || h > CL_TOP) return 0.0;
+    // the ground under the clouds: they ride up over high ground (a 4 km plateau
+    // has its cumulus at ~5 km, not inside the hills), merging back toward the
+    // tropopause, which stays put
+    vec4 tc = climate_at((atm_body * vec4(p, 0.0)).xyz);
+    float lift = tc.r * 6.0 * 0.9;
+    h -= lift * (1.0 - h / CL_TOP);
+    if (h < CL_BOT) return 0.0;
     vec3 bf = wind_pos(p);
     vec4 w = weather_at(bf);
     float cov = clamp(w.r * atm_mie.w, 0.0, 1.0);
     float fr = clamp(w.a * min(atm_mie.w, 1.5), 0.0, 1.0);
+    // weather follows the terrain: deserts and rain shadows dry out, air forced
+    // up windward slopes builds cloud along the ranges, the lee side clears
+    float oro = tc.g * 2.0 - 1.0;
+    float arid = tc.b;
+    cov = cov * (1.0 - 0.85 * arid) + 0.55 * max(oro, 0.0) * (1.0 - 0.6 * arid);
+    cov = clamp(cov * (1.0 - 0.55 * max(-oro, 0.0)), 0.0, 1.0);
+    fr *= 1.0 - 0.6 * arid;
     if (cov < 0.02 && fr < 0.02) return 0.0;
-    float ty = w.g;
+    // forced ascent over the ranges: heaped cumulus and towers rather than a flat deck
+    float ty = clamp(w.g + 0.3 * max(oro, 0.0) * tc.a, 0.0, 1.0);
     // ~40 km clusters: groups of cells, storm cores, anvil extent
     // (two tiling samples at incommensurate scales and orientations, so no grid shows)
     vec4 nc = noise3(bf / 150.0 + vec3(17.0, 3.0, 9.0));
@@ -817,7 +987,7 @@ float light_od(vec3 p, float fp) {
     // billows on a cloud's top shadow each other (cauliflower relief) instead of
     // the light seeing a smoothed blob
     float stp = 0.06 * CL_S;
-    vec3 q = p;
+    vec3 q = p - atm_sun.xyz * stp * cl_jit;
     vec3 l = atm_sun.xyz;
     for (int j = 0; j < 7; j++) {
         q += l * stp;
@@ -847,18 +1017,21 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
         float fr = max(w0.a, w1.a) * min(atm_mie.w, 1.5);
         float ty = max(w0.g, w1.g);
         if (fr < 0.02 && ty < 0.4) {
-            float tl = sphere_hit(ro, rd, atm_a.x + 3.9).x;
+            vec3 g0 = (atm_body * vec4(ro + rd * c0, 0.0)).xyz, g1 = (atm_body * vec4(ro + rd * (c0 + len), 0.0)).xyz;
+            float lm = max(climate_at(g0).r, climate_at(g1).r) * 6.0 * 0.9;
+            float tl = sphere_hit(ro, rd, atm_a.x + 3.9 + lm + 0.3).x;
             if (tl > c0 && tl < 1e8) { len -= tl - c0; c0 = tl; }
         }
     }
     float c0s = max(c0, 0.4 * CL_S);
-    float nsteps = above ? float(CL_STEPS) : float(CL_STEPS_MAX);
+    float nsteps = floor((above ? float(CL_STEPS) : float(CL_STEPS_MAX)) * clamp(atm_q.x, 0.25, 1.5));
     float gr = pow((c0s + len) / c0s, 1.0 / nsteps) - 1.0;
     float t = c0 + max(c0s * gr, 0.02 * CL_S) * jitter;
+    cl_jit = jitter;
     // sky light: Earth's blue sky; above a gas giant's or Venus's deck the light
     // comes mostly from the deck itself
     vec3 sky = CL_KIND > 0.5 ? vec3(0.5, 0.48, 0.44) : vec3(0.32, 0.5, 0.95);
-    for (int i = 0; i < CL_STEPS_MAX; i++) {
+    for (int i = 0; i < CL_STEPS_LOOP; i++) {
         if (float(i) >= nsteps) break;
         // (t - c0 + c0s): the series gr was sized for, also when the march starts at
         // the camera (inside the cloud shell, c0 = 0); t alone would run out of steps
@@ -876,6 +1049,7 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
             vec3 alb = cl_alb;
             float ext = d * SIGMA;
             float od = light_od(p, fp);
+            cl_jit = fract(cl_jit + 0.618034);
             vec3 sunc = sun_trans(p) * E_SUN;
             // multiple-scattering octaves (brighter, softer interiors) and silver lining
             float ms = 0.0;
@@ -1040,7 +1214,8 @@ float cloud_shadow(vec3 p, float fp) {
     // sunlight sees a cloud's full density (like light_od), not the view's area average
     cl_thin = 0.0;
     for (int k = 0; k < 5; k++) {
-        float ht = 1.7 + float(k) * float(k) * 0.5;   // 1.7, 2.2, 3.7, 6.2, 9.7 km
+        // 1.7, 2.2, 3.7, 6.2, 9.7 km over the sea, raised with the cloud layer over high ground
+        float ht = 1.7 + float(k) * float(k) * 0.5 + max(hp, 0.0) * 0.9 * (1.0 - 0.1 * float(k));
         if (ht > hp) od += cloud_density(p + l * (ht - hp) / mu, fp) * (0.7 + float(k) * 0.4);
     }
     cl_thin = 1.0;
@@ -1049,6 +1224,13 @@ float cloud_shadow(vec3 p, float fp) {
 
 float ign(vec2 px) {
     return fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
+}
+// white-noise hash (no line structure, unlike IGN, which showed through as
+// diagonal stripes wherever the history could not average it away)
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
 }
 "#;
 
@@ -1129,9 +1311,9 @@ void main() {
     vec4 cur = vec4(0.0, 0.0, 0.0, 1.0);
     if (top.y > 0.0) {
         float tc;
-        // (jitter from this buffer's own pixel grid: IGN sampled every k-th
-        // full-res pixel aliases into a cross-hatch on the clouds)
-        cur = cloud_layer(ro, rd, min(tb, top.y), fract(ign(lp + rs2.zw * 5.0) + rs.w), tc);
+        // (per pixel and per frame white noise: IGN's diagonal structure, and
+        // IGN sampled every k-th full-res pixel, showed as stripes and hatching)
+        cur = cloud_layer(ro, rd, min(tb, top.y), hash12(lp + vec2(rs.w * 1731.0, rs.w * 977.0) + rs2.zw * 37.0), tc);
         if (!(all(greaterThan(cur, vec4(-1e4))) && all(lessThan(cur, vec4(1e4))))) cur = vec4(0.0, 0.0, 0.0, 1.0);
     }
     float ta = clamp(cur.a, 0.0, 1.0);
@@ -1313,8 +1495,9 @@ pub struct Atmospheres {
     history: Option<CloudHistory>,
     frame: u32,
     black: TextureId,
-    /// march one pixel in every k × k block per frame
-    k: u32,
+    /// terrain / climate map (climate_map) and a neutral stand-in for other bodies
+    climate: TextureId,
+    neutral: TextureId,
 }
 
 pub fn fs_header() -> String {
@@ -1369,9 +1552,11 @@ impl Atmospheres {
         let t0 = std::time::Instant::now();
         let (noise, weather) = std::thread::scope(|s| {
             let n = s.spawn(cloud_noise);
+            let c = s.spawn(|| climate_map(land));
             let w = weather_map(land);
-            (n.join().unwrap(), w)
+            (n.join().unwrap(), (w, c.join().unwrap()))
         });
+        let (weather, climate) = weather;
         if std::env::var("VIEWER_DEBUG").is_ok() {
             eprintln!("cloud noise + weather in {:.2} s", t0.elapsed().as_secs_f64());
         }
@@ -1379,8 +1564,14 @@ impl Atmospheres {
             // debugging aid: the generated weather map (R coverage, G type, B cirrus, A fronts)
             let _ = image::RgbaImage::from_raw(WEATHER_W as u32, WEATHER_H as u32, weather.clone()).map(|i| i.save(path));
         }
+        if let Ok(path) = std::env::var("VIEWER_DUMP_CLIMATE") {
+            // debugging aid: R ground height, G orographic lift, B aridity, A land
+            let _ = image::RgbaImage::from_raw(CLIMATE_W as u32, CLIMATE_H as u32, climate.clone()).map(|i| i.save(path));
+        }
         let cnoise = tex(ctx, &noise, 512, 512, TextureWrap::Clamp);
         let weather = tex(ctx, &weather, WEATHER_W, WEATHER_H, TextureWrap::Repeat);
+        let climate = tex(ctx, &climate, CLIMATE_W, CLIMATE_H, TextureWrap::Repeat);
+        let neutral = tex(ctx, &[0, 128, 0, 0], 1, 1, TextureWrap::Clamp);
         let f4s = |names: &[&str]| -> Vec<UniformDesc> {
             std::iter::once(UniformDesc::new("rect", UniformType::Float4))
                 .chain(uniform_descs())
@@ -1404,9 +1595,7 @@ impl Atmospheres {
         rimgs.push("ccur".to_string());
         let resolve_pipeline = mk_pipe(ctx, FS_RESOLVE, rimgs, f4s(&["view_f", "view_r", "view_u", "pview_f", "pview_r", "pview_u", "pcam", "rs", "rs2"]));
         let black = tex(ctx, &[0, 0, 0, 255], 1, 1, TextureWrap::Clamp);
-        let res = std::env::var("VIEWER_CLOUD_RES").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.5).clamp(0.25, 1.0);
-        let k = (1.0 / res).round().clamp(1.0, 4.0) as u32;
-        Self { pipeline, vb, ib, weather, cnoise, luts: HashMap::new(), albedo: HashMap::new(), asset_dir: asset_dir.map(|p| p.to_path_buf()), cloud_pipeline, resolve_pipeline, targets: None, current: 0, history: None, frame: 0, black, k }
+        Self { pipeline, vb, ib, weather, cnoise, luts: HashMap::new(), albedo: HashMap::new(), asset_dir: asset_dir.map(|p| p.to_path_buf()), cloud_pipeline, resolve_pipeline, targets: None, current: 0, history: None, frame: 0, black, climate, neutral }
     }
 
     /// `<name>_color.jpg` of body `b` as an equirectangular texture (u = 0 at
@@ -1492,10 +1681,12 @@ impl Atmospheres {
             cl: [(time.rem_euclid(864_000.0)) as f32, 2.0 * (view.fovy * 0.5).tan() / window::screen_size().1, sun_ang_radius as f32, 0.0],
             cld: p.cloud,
             mode: [0.0; 4],
+            q: [crate::gfx::get().cloud_steps, 1.0, 0.0, 0.0],
         };
         // gas giants and Venus: the cloud layer's colours come from the body's map
         let weather = if p.cloud[3] > 0.5 { self.albedo_map(b) } else { self.weather };
-        Some(AtmoFrame { u, images: [lut, weather, self.cnoise, self.black], params: p })
+        let climate = if p.cloud[3] > 0.5 { self.neutral } else { self.climate };
+        Some(AtmoFrame { u, images: [lut, weather, self.cnoise, self.black, climate], params: p })
     }
 
     /// Render this frame's clouds of the body the camera is at, temporally upscaled:
@@ -1509,7 +1700,7 @@ impl Atmospheres {
         }
         let ctx = unsafe { get_internal_gl() }.quad_context;
         let (sw, sh) = window::screen_size();
-        let k = self.k;
+        let k = crate::gfx::get().cloud_k;
         let full = ((sw as u32).max(16), (sh as u32).max(16));
         let low = (full.0.div_ceil(k), full.1.div_ceil(k));
         if self.targets.as_ref().map(|t| (t.full, t.low)) != Some((full, low)) {
@@ -1571,7 +1762,7 @@ impl Atmospheres {
         let u = CloudU { rect: [-1.0, -1.0, 1.0, 1.0], atmo: au, view_f: vf, view_r: vr, view_u: vu, rs, rs2 };
         ctx.begin_pass(Some(t.cur.1), PassAction::Nothing);
         ctx.apply_pipeline(&self.cloud_pipeline);
-        ctx.apply_bindings(&Bindings { images: vec![f.images[0], f.images[1], f.images[2], self.black], ..quad.clone() });
+        ctx.apply_bindings(&Bindings { images: vec![f.images[0], f.images[1], f.images[2], self.black, f.images[4]], ..quad.clone() });
         ctx.apply_uniforms(UniformsSource::table(&u));
         ctx.draw(0, 6, 1);
         ctx.end_render_pass();
@@ -1592,7 +1783,7 @@ impl Atmospheres {
         };
         ctx.begin_pass(Some(t.hist[dst].1), PassAction::Nothing);
         ctx.apply_pipeline(&self.resolve_pipeline);
-        ctx.apply_bindings(&Bindings { images: vec![f.images[0], f.images[1], f.images[2], t.hist[src].0, t.cur.0], ..quad });
+        ctx.apply_bindings(&Bindings { images: vec![f.images[0], f.images[1], f.images[2], t.hist[src].0, f.images[4], t.cur.0], ..quad });
         ctx.apply_uniforms(UniformsSource::table(&u));
         ctx.draw(0, 6, 1);
         ctx.end_render_pass();
@@ -1655,6 +1846,7 @@ impl AtmoU {
             cl: [0.0; 4],
             cld: [1.2, 11.0, 1.0, 0.0],
             mode: [0.0; 4],
+            q: [1.0, 1.0, 0.0, 0.0],
         }
     }
 }

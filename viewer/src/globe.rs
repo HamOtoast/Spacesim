@@ -32,7 +32,6 @@ const FLOATS: usize = 13; // pos 3, normal 3, uv 2, (water depth, height) 2, det
 /// Detail-texture coordinates repeat every DETAIL_PERIOD metres (a multiple of every detail scale).
 const DETAIL_PERIOD: f64 = 4096.0;
 /// Refine until vertex spacing is below this many pixels.
-const SPLIT_PX: f64 = 7.0;
 const MAX_LEVEL: u32 = 21;
 const MAX_MESH_UPLOADS: usize = 48;
 const MAX_TEX_UPLOADS: usize = 6;
@@ -761,7 +760,8 @@ impl Globes {
         let cam_r = cam_bf.length();
         let horizon_cam = (r_low / cam_r.max(r_low)).acos();
 
-        // ---- select patches
+        // ---- select patches (split threshold from the graphics setting)
+        let split_px = crate::gfx::get().terrain_px;
         let mut draw: Vec<Key> = Vec::new();
         let mut want_mesh: Vec<(f64, Key)> = Vec::new();
         let mut stack: Vec<Key> = vec![(0, 0, 0), (0, 1, 0)];
@@ -804,7 +804,7 @@ impl Globes {
             let d = (center_w.length() - sphere_r).max((cam_r - radius - hmax).max(1.0));
             let px = spacing / d * focal;
             let children = [(k.0 + 1, 2 * k.1, 2 * k.2), (k.0 + 1, 2 * k.1 + 1, 2 * k.2), (k.0 + 1, 2 * k.1, 2 * k.2 + 1), (k.0 + 1, 2 * k.1 + 1, 2 * k.2 + 1)];
-            if px > SPLIT_PX && k.0 < MAX_LEVEL {
+            if px > split_px && k.0 < MAX_LEVEL {
                 let ready = children.iter().all(|c| g.patches.contains_key(c));
                 if ready {
                     stack.extend_from_slice(&children);
@@ -847,7 +847,7 @@ impl Globes {
         };
         let (atm, atm_images) = match atmo {
             Some(f) => (f.u, f.images),
-            None => (crate::atmo::AtmoU::zeroed(), [self.black; 4]),
+            None => (crate::atmo::AtmoU::zeroed(), [self.black; 5]),
         };
         let p = g.params;
         let flags = [
@@ -927,7 +927,7 @@ impl Globes {
                 shadow: self.shadow,
                 atm,
             };
-            ctx.apply_bindings(&Bindings { vertex_buffers: vec![patch.vb], index_buffer: self.ib, images: vec![tex, night, detail, atm_images[0], atm_images[1], atm_images[2], atm_images[3]] });
+            ctx.apply_bindings(&Bindings { vertex_buffers: vec![patch.vb], index_buffer: self.ib, images: vec![tex, night, detail, atm_images[0], atm_images[1], atm_images[2], atm_images[3], atm_images[4]] });
             ctx.apply_uniforms(UniformsSource::table(&u));
             ctx.draw(0, (N * N * 6 + 4 * N * 6) as i32, 1);
         }

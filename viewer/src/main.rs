@@ -18,6 +18,7 @@
 
 mod assets;
 mod atmo;
+mod gfx;
 mod globe;
 mod hud;
 mod map;
@@ -571,6 +572,7 @@ impl App {
 
 #[macroquad::main(window_conf)]
 async fn main() {
+    gfx::init();
     let screenshot = std::env::var("VIEWER_SCREENSHOT").ok();
     let shot_frames = env_f64("VIEWER_FRAMES").unwrap_or(4.0) as u32;
 
@@ -654,6 +656,7 @@ async fn main() {
 
     app.menu.open = std::env::var("VIEWER_MENU").is_ok();
     let mut frame = 0u32;
+    let mut gfx_open = std::env::var("VIEWER_GFX_PANEL").is_ok();
     loop {
         if is_key_pressed(KeyCode::Escape) {
             app.menu.open = !app.menu.open;
@@ -834,6 +837,10 @@ async fn main() {
             menu::MenuAction::None => {}
         }
         draw_text(format!("{} fps", get_fps()), screen_width() - 70.0, 20.0, 16.0, Color::new(1.0, 1.0, 1.0, 0.35));
+        // graphics settings (kept out of automated screenshots unless asked for)
+        if screenshot.is_none() || gfx_open {
+            menu::graphics_panel(&mut gfx_open);
+        }
 
         frame += 1;
         if let Some(path) = &screenshot {
