@@ -288,7 +288,7 @@ float vn(vec3 p) {
 void main() {
     float fade = 1.0 - smoothstep(tone.w * 0.85, tone.w, length(vpos));
     if (up.w > 0.5) {
-        gl_FragColor = vec4(0.0, 0.0, 0.0, tone.z * fade);
+        gl_FragColor = vec4(tone.z * fade * vec3(1.0, 0.94, 0.8), 1.0);
         return;
     }
     vec3 n = normalize(vnormal);
@@ -353,7 +353,8 @@ impl Scatter {
                     // and test strictly so a pixel is darkened once
                     depth_test: Comparison::Less,
                     depth_write: true,
-                    color_blend: Some(BlendState::new(Equation::Add, BlendFactor::Zero, BlendFactor::OneMinusValue(BlendValue::SourceAlpha))),
+                    // per channel: shadowed ground keeps the blue sky light, loses the warm sun
+                    color_blend: Some(BlendState::new(Equation::Add, BlendFactor::Zero, BlendFactor::OneMinusValue(BlendValue::SourceColor))),
                     ..Default::default()
                 },
                 uniforms,
