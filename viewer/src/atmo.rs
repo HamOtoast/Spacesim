@@ -364,7 +364,7 @@ pub struct AtmoU {
     pub a: [f32; 4],    // ground radius, top radius, Rayleigh H, Mie H [km]
     pub ray: [f32; 4],  // Rayleigh scattering /km, Mie g
     pub mie: [f32; 4],  // Mie scattering /km, w: cloud coverage multiplier
-    pub mext: [f32; 4], // Mie extinction /km
+    pub mext: [f32; 4], // Mie extinction /km, w: horizon gap the sky pass fills [km]
     pub oz: [f32; 4],   // ozone absorption /km, w: clouds on
     pub cam: [f32; 4],  // camera rel. planet centre [km], w: exposure
     pub sun: [f32; 4],  // direction to the sun, w: sun visibility
@@ -422,6 +422,7 @@ const float CL_BOT = 1.2;
 const float CL_TOP = 11.0;
 const float CI_ALT = 11.5;
 const float SIGMA = 7.0;
+const int CL_STEPS = 96;
 
 vec2 sphere_hit(vec3 ro, vec3 rd, float r) {
     float b = dot(ro, rd);
@@ -608,9 +609,15 @@ float cloud_density(vec3 p, float fp) {
     if (fd < 1.0) {
         vec4 n = noise3(bf / 3.0 + vec3(0.0, 0.0, atm_cl.x * 2e-5));
         float df = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
+        // ~60 m curls on edges seen up close (from the ground or a plane)
+        float ff = smoothstep(0.004, 0.03, fp);
+        if (ff < 1.0) df = mix(df * 0.75 + noise3(bf / 0.55 + vec3(atm_cl.x * 1e-4)).g * 0.25, df, ff);
+        // wispy at the base, billowy (cauliflower) further up
         df = mix(df, 1.0 - df, clamp(hr * 4.0, 0.0, 1.0));
-        float er = clamp(remap(d, df * 0.35, 1.0, 0.0, 1.0), 0.0, 1.0);
-        d = mix(er, d * 0.82, fd);
+        float er = clamp(remap(d, df * 0.5, 1.0, 0.0, 1.0), 0.0, 1.0);
+        // resolved up close, a cumulus is far denser than its area average:
+        // sharp edges and bright, solid-looking domes instead of soft smoke
+        d = mix(er * 2.2, d * 0.82, fd);
     }
     // an area average of opaque puffs lets light through the gaps: convert the
     // covered fraction to an equivalent thin density over the layer
@@ -643,10 +650,14 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
     float wsum = 0.0, tsum = 0.0;
     float nu = dot(rd, atm_sun.xyz);
     float len = min(c1 - c0, 220.0);
-    float dt = len / 64.0;
-    float t = c0 + dt * jitter;
+    // steps grow in proportion to distance (a constant size on screen): tens of
+    // metres in the cloud just overhead, kilometres near the horizon or from orbit
+    float c0s = max(c0, 0.4);
+    float gr = pow((c0s + len) / c0s, 1.0 / float(CL_STEPS)) - 1.0;
+    float t = c0 + max(c0s * gr, 0.02) * jitter;
     vec3 sky = vec3(0.32, 0.5, 0.95);
-    for (int i = 0; i < 64; i++) {
+    for (int i = 0; i < CL_STEPS; i++) {
+        float dt = max(t * gr, 0.02);
         if (T < 0.02 || t > c0 + len) break;
         vec3 p = ro + rd * t;
         float fp = t * atm_cl.y;
@@ -666,7 +677,9 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
             float hn = clamp((length(p) - atm_a.x - CL_BOT) / 6.0, 0.0, 1.0);
             float day = smoothstep(-0.12, 0.3, dot(normalize(p), atm_sun.xyz)) * atm_sun.w;
             // sky light from above, less of it deep inside and under the cloud
-            vec3 amb = (sky * (0.3 + 0.7 * hn) + vec3(0.2) * (1.0 - hn) * 0.3) * day * E_SUN * 0.04 * exp(-od * 0.08);
+            vec3 amb = (sky * (0.3 + 0.7 * hn) + vec3(0.2) * (1.0 - hn) * 0.3) * day * E_SUN * 0.04 * exp(-od * 0.08)
+                // light bounced off the ground and the cloud field lights the bases grey, not black
+                + vec3(0.9, 0.9, 0.85) * day * E_SUN * 0.012 * (1.0 - hn);
             vec3 S = sunc * ms * powder * 2.4 + amb;
             float tr = exp(-ext * dt);
             float w = T * (1.0 - tr);
@@ -843,7 +856,7 @@ void main() {
     bool fill = false;
     if (ground && atm_mode.x > 0.5) {
         float b = length(cross(ro, rd));
-        if (b < atm_a.x - 6.0) discard;
+        if (b < atm_a.x - atm_mext.w) discard;
         fill = true;
     }
     float tmax = ground ? max(g.x, 0.0) : 1e9;
@@ -1204,7 +1217,10 @@ impl Atmospheres {
             a: [p.ground, p.top, p.h_r, p.h_m],
             ray: [p.rayleigh[0], p.rayleigh[1], p.rayleigh[2], p.mie_g],
             mie: [p.mie_scat[0], p.mie_scat[1], p.mie_scat[2], coverage],
-            mext: [p.mie_ext[0], p.mie_ext[1], p.mie_ext[2], 0.0],
+            // the globe mesh's flat patches fall short of the round horizon by about
+            // (patch size)^2 / 8R, which scales with the camera's altitude; from the
+            // ground the gap is metres, from orbit kilometres
+            mext: [p.mie_ext[0], p.mie_ext[1], p.mie_ext[2], ((c.length() - p.ground as f64) * 0.02).clamp(0.01, 6.0) as f32],
             oz: [p.ozone[0], p.ozone[1], p.ozone[2], if p.clouds && coverage > 0.0 { 1.0 } else { 0.0 }],
             cam: [c.x as f32, c.y as f32, c.z as f32, p.exposure],
             sun: [sun.x as f32, sun.y as f32, sun.z as f32, sun_visible],

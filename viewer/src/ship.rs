@@ -2,7 +2,7 @@
 //! Vessel axes: +Y is the nose (CM apex), the SPS engine fires toward −Y.
 
 use crate::render::to_vec3;
-use macroquad::miniquad::{BlendFactor, BlendState, BlendValue, Equation};
+use macroquad::miniquad::{BlendFactor, BlendState, Equation};
 use macroquad::prelude::*;
 use space_physics::math::DVec3;
 use space_physics::vessel::{Engine, Part, Vessel};
@@ -138,31 +138,26 @@ void main() {
 
 /// Plume length [m] for a vacuum factor (1 = vacuum, 0 = sea level).
 fn plume_length(vac: f64) -> f64 {
-    12.0 + 26.0 * vac
+    16.0 + 24.0 * vac
 }
 
-/// Layered exhaust plume (Waterfall-style): a hot core, the inner plume and a
-/// wide faint halo; each layer's alpha comes from the colour, the shape from
-/// the ambient pressure.
-fn plume_builder(vac: f64) -> Builder {
-    let mut p = Builder { pos: vec![], nrm: vec![], col: vec![], idx: vec![] };
-    let y0 = NOZZLE_EXIT_Y + 0.02;
+/// SPS nozzle exit radius [m].
+const EXIT_R: f64 = 1.25;
+
+/// Half width [m] of the box the plume is ray-marched in (wide enough for the
+/// faint vacuum fan, which spreads at ~40°).
+fn plume_half_width(vac: f64) -> f64 {
     let len = plume_length(vac);
-    let ring = |r0: f64, r1: f64, l: f64, k: f64| -> Vec<(f64, f64)> {
-        (0..=14)
-            .map(|i| {
-                let t = i as f64 / 14.0;
-                (y0 - l * t, r0 + (r1 - r0) * t.powf(k))
-            })
-            .collect()
-    };
-    // halo (vacuum only), inner plume, core (all at the nozzle)
-    let lerp = |a: f64, b: f64| a + (b - a) * vac;
-    // hypergolic exhaust in vacuum is faint and translucent (pale orange to violet)
-    let a = |sea: f64, vacuum: f64| lerp(sea, vacuum).round() as u8;
-    p.lathe(&ring(1.2, lerp(1.6, 16.0), len, lerp(1.0, 0.45)), 40, [200, 150, 235, a(40.0, 7.0)]);
-    p.lathe(&ring(1.1, lerp(1.0, 6.5), len, lerp(1.0, 0.55)), 40, [255, 175, 150, a(120.0, 40.0)]);
-    p.lathe(&ring(0.95, lerp(0.35, 1.4), lerp(5.0, 2.5), 1.0), 32, [255, 235, 210, a(200.0, 185.0)]);
+    let kh = 0.09 + (0.9 - 0.09) * vac;
+    EXIT_R * (1.0 + len * kh) * 1.7 + 0.5
+}
+
+/// The volume the plume is drawn in: a box from the nozzle exit downstream.
+fn plume_box(vac: f64) -> Builder {
+    let mut p = Builder { pos: vec![], nrm: vec![], col: vec![], idx: vec![] };
+    let len = plume_length(vac);
+    let w = plume_half_width(vac);
+    p.cuboid(DVec3::new(0.0, NOZZLE_EXIT_Y - len * 0.5, 0.0), DVec3::new(w, len * 0.5, w), [DVec3::X, DVec3::Y, DVec3::Z], [255; 4]);
     p
 }
 
@@ -171,28 +166,35 @@ attribute vec3 position;
 attribute vec2 texcoord;
 attribute vec4 color0;
 attribute vec4 normal;
-varying lowp vec4 color;
 varying highp vec3 vnormal;
 varying highp vec3 vpos;
-varying highp vec3 q;
 uniform mat4 Model;
 uniform mat4 Projection;
 void main() {
     gl_Position = Projection * Model * vec4(position, 1.0);
     gl_Position.z = (log2(max(1e-6, 1.0 + gl_Position.w)) * 0.060206 - 1.0) * gl_Position.w;
-    color = color0 / 255.0;
     vnormal = normal.xyz;
     vpos = position;
-    q = vec3(texcoord.x, texcoord.y, normal.w);
 }"#;
 
+/// Volumetric exhaust: each pixel integrates the glow of the gas along its ray
+/// through the plume (optically thin, so light just adds up). The gas leaves
+/// the nozzle hot (white-yellow), cools and spreads downstream. In air the
+/// over-expanded jet is pinched into a column with shock diamonds and orange
+/// edges; in vacuum it fans out into a faint, nearly invisible plume. Turbulent
+/// eddies scroll downstream at the exhaust speed.
 const PLUME_FRAG: &str = r#"#version 100
 precision highp float;
-varying lowp vec4 color;
 varying highp vec3 vnormal;
 varying highp vec3 vpos;
-varying highp vec3 q;       // axial distance [m], cos, sin of the angle round the axis
-uniform vec4 pl;            // x: time, y: throttle, z: vacuum factor, w: plume length [m]
+uniform vec4 pl;      // x: time, y: throttle, z: vacuum factor, w: plume length [m]
+uniform vec4 p_org;   // nozzle exit centre (camera-relative), w: box half width
+uniform vec4 p_ax;    // downstream axis
+uniform vec4 p_u;     // two axes across the plume
+uniform vec4 p_v;
+uniform vec4 p_gnd;   // ground plane (camera-relative): dot(p_gnd.xyz, x) = p_gnd.w
+
+const float RE = 1.25;      // exit radius [m]
 
 float hash(vec3 p) {
     p = fract(p * 0.3183099 + 0.1);
@@ -207,32 +209,108 @@ float vnoise(vec3 x) {
                mix(mix(hash(i + vec3(0, 0, 1)), hash(i + vec3(1, 0, 1)), f.x), mix(hash(i + vec3(0, 1, 1)), hash(i + vec3(1, 1, 1)), f.x), f.y), f.z);
 }
 
-void main() {
-    vec3 n = normalize(vnormal);
-    float facing = abs(dot(n, normalize(-vpos)));
-    // soft edges: thin where we look through the plume's rim
-    float soft = facing * facing * (3.0 - 2.0 * facing);
-    float ax = q.x / pl.w;
-    // the core starts at the throat; the outer layers fade in as they spread
-    float fin = color.a > 0.7 ? 0.03 : 0.04 + 0.16 * pl.z;
-    float along = smoothstep(0.0, fin, ax) * (1.0 - smoothstep(0.2, 0.85, ax));
-    along *= 1.0 / (1.0 + ax * 6.0 * pl.z);
-    // turbulence scrolling away from the nozzle
-    vec3 np = vec3(q.x * 0.45 - pl.x * 18.0, q.y * 1.6, q.z * 1.6);
-    float turb = vnoise(np) * 0.6 + vnoise(np * 2.7 + 11.0) * 0.4;
-    turb = mix(1.0, 0.45 + turb * 1.1, smoothstep(0.02, 0.2, ax));
-    // shock diamonds when the exhaust is held together by the air
-    float shock = mix(0.7 + 1.2 * pow(0.5 + 0.5 * cos(q.x * 2.6), 6.0), 1.0, pl.z);
-    float a = color.a * pl.y * soft * along * turb * shock;
-    // hot (white-yellow) near the throat, cooling to the layer's colour
-    vec3 c = mix(color.rgb, vec3(1.0, 0.96, 0.9), exp(-q.x * 0.6));
-    // the core is brightest on its axis, not at its rim
-    if (color.a > 0.7) {
-        // the core is its own short cone: fade it out over its length (no end cap)
-        float cl = q.x / mix(5.0, 2.5, pl.z);
-        a *= mix(1.0, 0.45, pl.z) * facing * (1.0 - smoothstep(0.25, 0.95, cl));
+float core_r(float x, float V) {
+    float lam = 2.6;
+    float r = RE * (1.0 + x * mix(0.035, 0.42, V));
+    // the jet necks in and bulges out between shock diamonds
+    return r * (1.0 + 0.13 * (1.0 - V) * sin(6.2832 * x / lam));
+}
+
+// ground plane in the plume's frame: dot(g.xyz, p) = g.w
+vec4 g;
+
+vec3 emission(vec3 p) {
+    float V = pl.z;
+    float above = dot(g.xyz, p) - g.w;
+    if (above < 0.0) return vec3(0.0);
+    float len = pl.w;
+    float x = p.x;
+    if (x < 0.0 || x > len) return vec3(0.0);
+    float r2 = dot(p.yz, p.yz);
+    float Rc = core_r(x, V);
+    float Rh = RE * (1.0 + x * mix(0.09, 0.9, V));
+    float Lc = mix(9.0, 11.0, V);
+    // turbulence: eddies scale with the plume's width and stream away at ~1 km/s
+    vec3 np = vec3(x * 0.45 - pl.x * 40.0, p.y / (0.35 * Rc + 0.4), p.z / (0.35 * Rc + 0.4));
+    float n = vnoise(np) * 0.6 + vnoise(np * 2.3 + 7.0) * 0.4;
+    float turb = mix(1.0, 0.3 + 1.4 * n, smoothstep(0.3, 5.0, x));
+    float fade = 1.0 - smoothstep(0.45 * len, len, x);
+    float a2 = RE * RE;
+    float core = exp(-2.6 * r2 / (Rc * Rc)) * exp(-x / Lc) * a2 / (Rc * Rc) * turb;
+    float halo = exp(-2.0 * r2 / (Rh * Rh)) * exp(-x / (Lc * 1.6)) * a2 / (Rh * Rh) * turb;
+    float hot = exp(-x / 1.3) * exp(-3.0 * r2 / a2);
+    float lam = 2.6;
+    float dia = (1.0 - V) * pow(0.5 + 0.5 * cos(6.2832 * (x - 0.4) / lam), 12.0) * exp(-x / (3.2 * lam))
+        * exp(-r2 / (0.18 * a2)) * smoothstep(0.2, 1.2, x);
+    // colours: air - orange flame with yellow diamonds; vacuum - pale peach core, faint violet fan
+    vec3 cc = mix(vec3(1.0, 0.5, 0.18), vec3(1.0, 0.72, 0.5), V);
+    vec3 ch = mix(vec3(0.95, 0.3, 0.08), vec3(0.55, 0.42, 0.85), V);
+    vec3 e = cc * core * mix(0.5, 0.16, V)
+           + ch * halo * mix(0.3, 0.12, V)
+           + vec3(1.0, 0.9, 0.75) * hot * mix(0.55, 0.4, V)
+           + vec3(1.0, 0.85, 0.55) * dia * 1.3;
+    // where the jet reaches the ground it is turned and spreads out along it:
+    // a low glowing sheet around the impact point
+    float gx = g.w / min(g.x, -1e-3);   // axial distance from the exit to the ground
+    if (gx > 0.0 && gx < len) {
+        vec3 hit = vec3(gx, 0.0, 0.0);
+        float rho = length((p - hit) - g.xyz * dot(p - hit, g.xyz));
+        float Rg = core_r(gx, V) * 1.4;
+        float impact = exp(-gx / Lc) * a2 / (Rg * Rg);
+        float sheet = exp(-above / (0.5 + 0.25 * rho)) * exp(-rho / (1.6 * Rg)) * smoothstep(0.0, 0.6 * Rg, rho + 0.3);
+        e += mix(vec3(1.0, 0.55, 0.2), vec3(1.0, 0.75, 0.5), V) * sheet * impact * turb * 1.1;
     }
-    gl_FragColor = vec4(c, clamp(a, 0.0, 1.0));
+    // nothing may reach the walls of the box it is marched in
+    float wall = 1.0 - smoothstep(0.55 * p_org.w, 0.95 * p_org.w, max(abs(p.y), abs(p.z)));
+    return e * fade * wall;
+}
+
+void main() {
+    vec3 rd = normalize(vpos);
+    // ray in the plume's frame: x downstream from the exit, y, z across
+    vec3 o = -vec3(dot(p_org.xyz, p_ax.xyz), dot(p_org.xyz, p_u.xyz), dot(p_org.xyz, p_v.xyz));
+    vec3 d = vec3(dot(rd, p_ax.xyz), dot(rd, p_u.xyz), dot(rd, p_v.xyz));
+    d = sign(d) * max(abs(d), vec3(1e-6)) + vec3(1e-7);
+    float w = p_org.w;
+    vec3 t0 = (vec3(0.0, -w, -w) - o) / d;
+    vec3 t1 = (vec3(pl.w, w, w) - o) / d;
+    vec3 tmn = min(t0, t1), tmx = max(t0, t1);
+    float tn = max(max(tmn.x, tmn.y), tmn.z);
+    float tf = min(min(tmx.x, tmx.y), tmx.z);
+    if (tf <= max(tn, 0.0)) discard;
+    g = vec4(dot(p_gnd.xyz, p_ax.xyz), dot(p_gnd.xyz, p_u.xyz), dot(p_gnd.xyz, p_v.xyz),
+             p_gnd.w - dot(p_gnd.xyz, p_org.xyz));
+    // stop at the ground
+    float dg = dot(g.xyz, d);
+    float tg = (g.w - dot(g.xyz, o)) / dg;
+    bool hits_ground = dg < 0.0 && tg < tf;
+    if (hits_ground) tf = max(tg, 0.0);
+    // one fragment per pixel: the entry face from outside, the exit face from inside
+    bool inside = tn <= 0.0;
+    bool front = dot(vnormal, rd) < 0.0;
+    if (inside == front) discard;
+    float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))) + fract(pl.x * 7.31));
+    vec3 acc = vec3(0.0);
+    float t = max(tn, 0.0);
+    for (int i = 0; i < 80; i++) {
+        if (t >= tf) break;
+        vec3 p = o + d * t;
+        // steps a fraction of the local plume width: fine near the hot core
+        float rr = length(p.yz);
+        float dt = clamp(0.28 * max(core_r(max(p.x, 0.0), pl.z), 0.6 * rr), 0.04, 8.0);
+        dt = min(dt, tf - t);
+        acc += emission(o + d * (t + dt * jit)) * dt;
+        t += dt;
+    }
+    // looking into the bell: the hot throat glows through the exit
+    vec3 pe = o + d * tf;
+    if (pe.x < 0.02 && !hits_ground) {
+        float re = length(pe.yz) / RE;
+        acc += vec3(1.0, 0.88, 0.7) * smoothstep(1.0, 0.3, re) * mix(1.4, 1.0, pl.z);
+    }
+    acc *= pl.y;
+    // bright gas saturates toward white, like film or an eye
+    gl_FragColor = vec4(1.0 - exp(-acc * 1.3), 1.0);
 }"#;
 
 pub struct ShipModel {
@@ -293,7 +371,7 @@ impl ShipModel {
             b.cuboid(c, DVec3::new(0.38, 0.05, 0.38), [DVec3::X, DVec3::Y, DVec3::Z], [225, 225, 230, 60]);
         }
 
-        let p = plume_builder(1.0);
+        let p = plume_box(1.0);
 
         let make_mesh = |b: &Builder| Mesh {
             vertices: b
@@ -325,11 +403,11 @@ impl ShipModel {
         let plume_mat = load_material(
             ShaderSource::Glsl { vertex: PLUME_VERTEX, fragment: PLUME_FRAG },
             MaterialParams {
-                uniforms: vec![UniformDesc::new("pl", UniformType::Float4)],
+                uniforms: ["pl", "p_org", "p_ax", "p_u", "p_v", "p_gnd"].iter().map(|n| UniformDesc::new(n, UniformType::Float4)).collect(),
                 pipeline_params: PipelineParams {
                     depth_test: Comparison::LessOrEqual,
                     depth_write: false,
-                    color_blend: Some(BlendState::new(Equation::Add, BlendFactor::Value(BlendValue::SourceAlpha), BlendFactor::One)),
+                    color_blend: Some(BlendState::new(Equation::Add, BlendFactor::One, BlendFactor::One)),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -342,8 +420,9 @@ impl ShipModel {
     /// Draw at true scale; `cam` is the camera position in the vessel's frame.
     /// `fill`: light reflected from the planet below (direction toward it, colour).
     /// `pressure`: ambient air pressure [Pa] (shapes the exhaust plume).
+    /// `ground`: the ground plane under the ship (camera-relative: up, offset), if any.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, v: &Vessel, cam: DVec3, sun_dir: DVec3, sun_light: Vec3, ambient: Vec3, fill: (DVec3, Vec3), pressure: f64) {
+    pub fn draw(&mut self, v: &Vessel, cam: DVec3, sun_dir: DVec3, sun_light: Vec3, ambient: Vec3, fill: (DVec3, Vec3), pressure: f64, ground: Option<(DVec3, f64)>) {
         let q = v.body.orientation;
         let origin = v.body.point_to_world(DVec3::ZERO) - cam;
         let place = |b: &Builder, mesh: &mut Mesh| {
@@ -366,21 +445,23 @@ impl ShipModel {
         if throttle > 0.0 {
             // vacuum: the exhaust balloons out; at sea level it stays a column
             let vac = (-pressure / 12_000.0).exp();
-            self.plume_local = plume_builder(vac);
+            self.plume_local = plume_box(vac);
             if self.plume.vertices.len() != self.plume_local.pos.len() {
                 self.plume = Mesh { vertices: vec![Vertex { position: Vec3::ZERO, uv: Vec2::ZERO, color: [0; 4], normal: Vec4::ZERO }; self.plume_local.pos.len()], indices: self.plume_local.idx.clone(), texture: None };
             }
             place(&self.plume_local, &mut self.plume);
-            for (i, vtx) in self.plume.vertices.iter_mut().enumerate() {
-                let p = self.plume_local.pos[i];
-                let a = p.z.atan2(p.x);
-                // axial distance from the nozzle exit [m], and the angle round the axis
-                vtx.uv = Vec2::new((NOZZLE_EXIT_Y - p.y) as f32, a.cos() as f32);
-                vtx.normal.w = a.sin() as f32;
-                vtx.color = self.plume_local.col[i];
-            }
-            let flicker = 0.92 + 0.08 * (get_time() * 61.0).sin() as f32;
+            let flicker = 0.95 + 0.05 * (get_time() * 61.0).sin() as f32;
+            let v4 = |d: DVec3, w: f64| vec4(d.x as f32, d.y as f32, d.z as f32, w as f32);
+            let org = origin + q.rotate(DVec3::new(0.0, NOZZLE_EXIT_Y, 0.0));
             self.plume_mat.set_uniform("pl", vec4(get_time() as f32 % 1000.0, throttle as f32 * flicker, vac as f32, plume_length(vac) as f32));
+            self.plume_mat.set_uniform("p_org", v4(org, plume_half_width(vac)));
+            self.plume_mat.set_uniform("p_ax", v4(q.rotate(-DVec3::Y), 0.0));
+            self.plume_mat.set_uniform("p_u", v4(q.rotate(DVec3::X), 0.0));
+            self.plume_mat.set_uniform("p_v", v4(q.rotate(DVec3::Z), 0.0));
+            // far below when there is no ground
+            let (gup, gh) = ground.unwrap_or((DVec3::Y, -1e9));
+            // (a little below the true surface: the drawn terrain differs by a fraction of a metre)
+            self.plume_mat.set_uniform("p_gnd", v4(gup, gh - 0.8));
             gl_use_material(&self.plume_mat);
             draw_mesh(&self.plume);
         }

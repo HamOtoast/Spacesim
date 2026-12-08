@@ -12,6 +12,7 @@
 //!   [VIEWER_NO_HELP=1] [VIEWER_THROTTLE=0..1] [VIEWER_STEP=1] [VIEWER_MENU=1]
 //!   [VIEWER_GLOBE_DEBUG=1] (prints level-of-detail statistics)
 //!   [VIEWER_INC=deg] [VIEWER_NU_OFFSET=deg] (orbit inclination / move along the orbit)
+//!   [VIEWER_SHOT_SEQ=n] (also save the n frames before the last, to check for flicker)
 //!   [VIEWER_CLOUDS=x] (cloud coverage multiplier; 0 = no clouds) [VIEWER_CLOUD_RES=0.1..1]
 
 mod assets;
@@ -423,7 +424,15 @@ impl App {
         let right = fwd.cross(up);
         let (y, p) = (self.cam_yaw.to_radians(), self.cam_pitch.to_radians());
         let dir = -fwd * (p.cos() * y.cos()) + right * (p.cos() * y.sin()) + up * p.sin();
-        let cam = target + dir * self.cam_dist;
+        let mut cam = target + dir * self.cam_dist;
+        // never under the ground: lift the camera to 1.5 m above the terrain below it
+        let b = self.sys().body(v.frame);
+        if b.crush_altitude.is_none() {
+            let floor = b.radius + self.sys().surface_height_at(v.frame, cam, self.universe.time) + 1.5;
+            if cam.length() < floor {
+                cam = cam.normalize() * floor;
+            }
+        }
         (cam, View::looking(target - cam, up, 60f32.to_radians()))
     }
 
@@ -739,7 +748,13 @@ async fn main() {
                 let alt = ship_pos.length() - fb.radius;
                 if alt > a.top_altitude { 0.0 } else { a.sample(alt.max(0.0)).pressure }
             });
-            ship_model.draw(app.vessel(), cam, sun_dir, sun_light, ambient, (down, shine), pressure);
+            // the ground under the ship (camera-relative plane), so the exhaust stops at it
+            let ground = (fb.crush_altitude.is_none()).then(|| {
+                let up = ship_pos.normalize();
+                let h = fb.radius + app.sys().surface_height_at(frame_body, ship_pos, t);
+                (up, up.dot(up * h - cam))
+            });
+            ship_model.draw(app.vessel(), cam, sun_dir, sun_light, ambient, (down, shine), pressure, ground);
         }
         set_default_camera();
 
@@ -790,6 +805,11 @@ async fn main() {
         frame += 1;
         if let Some(path) = &screenshot {
             let waiting = app.map_mode && app.predictor.latest.is_none() && frame < 3_000;
+            // VIEWER_SHOT_SEQ=n also saves the n frames before the last (out_1.png ...) to look for flicker
+            let seq = env_f64("VIEWER_SHOT_SEQ").unwrap_or(0.0) as u32;
+            if seq > 0 && !waiting && frame + seq >= shot_frames && frame < shot_frames {
+                get_screen_data().export_png(&path.replace(".png", &format!("_{}.png", shot_frames - frame)));
+            }
             if frame >= shot_frames && !waiting {
                 get_screen_data().export_png(path);
                 break;

@@ -419,6 +419,7 @@ uniform sampler2D night;
 uniform sampler2D detail;
 uniform vec4 sun_dir;   // xyz world, w: sun visible (eclipse) 0..1
 uniform vec4 flags;     // x: night lights, y: ocean, z: has atmosphere, w: metres per pixel per metre of distance
+uniform mat4 model;     // body-fixed → world (rotation part)
 
 // tiling noise, triplanar in body-fixed axes; one repeat per `scale` metres
 float tri(vec3 p, vec3 w, float scale) {
@@ -441,11 +442,47 @@ void main() {
     vec3 tw = abs(normalize(v_nbf));
     tw = tw / (tw.x + tw.y + tw.z);
     float land = flags.y > 0.5 ? 1.0 - smoothstep(-2.0, 1.0, depth) : 1.0;
-    float d1 = (tri(v_detail, tw, 256.0) - 0.5) * (1.0 - smoothstep(6.0, 40.0, foot));
-    float d2 = (tri(v_detail, tw, 32.0) - 0.5) * (1.0 - smoothstep(0.8, 5.0, foot));
-    float d3 = (tri(v_detail, tw, 4.0) - 0.5) * (1.0 - smoothstep(0.1, 0.6, foot));
-    float dsum = (d1 * 0.5 + d2 * 0.6 + d3 * 0.55) * land;
+    float k1 = 1.0 - smoothstep(6.0, 40.0, foot);
+    float k2 = 1.0 - smoothstep(0.8, 5.0, foot);
+    float k3 = 1.0 - smoothstep(0.1, 0.6, foot);
+    float k4 = 1.0 - smoothstep(0.015, 0.09, foot);
+    float d1 = (tri(v_detail, tw, 256.0) - 0.5) * k1;
+    float d2 = (tri(v_detail, tw, 32.0) - 0.5) * k2;
+    float d3 = (tri(v_detail, tw, 4.0) - 0.5) * k3;
+    float d4 = k4 > 0.0 ? (tri(v_detail, tw, 0.5) - 0.5) * k4 : 0.0;
+    float dsum = (d1 * 0.5 + d2 * 0.6 + d3 * 0.55 + d4 * 0.5) * land;
     albedo *= 1.0 + dsum;
+    // Up close the imagery (hundreds of metres per pixel) is one flat colour, so
+    // the ground's look comes from procedural cover: darker, greener patches of
+    // scrub and lighter bare soil on 10–100 m scales, and bumps lit by the sun.
+    vec3 bump = vec3(0.0);
+    float k0 = (1.0 - smoothstep(3.0, 30.0, foot)) * land;
+    if (k0 > 0.0) {
+        float green = clamp((albedo.g - albedo.r) * 6.0 + 0.5, 0.0, 1.0);
+        float p1 = tri(v_detail * 1.0 + 300.0, tw, 128.0);
+        float p2 = tri(v_detail + 700.0, tw, 16.0);
+        float scrub = smoothstep(0.42, 0.62, p1 * 0.65 + p2 * 0.45 - 0.1 + 0.25 * green);
+        vec3 plant = albedo * vec3(0.62, 0.78, 0.55);
+        vec3 soil = albedo * vec3(1.18, 1.1, 1.0);
+        albedo = mix(albedo, mix(soil, plant, scrub), k0 * 0.85);
+        // micro relief: height from the same noise, its slope bends the normal
+        vec3 nb = normalize(v_nbf);
+        vec3 t1 = normalize(cross(nb, abs(nb.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0)));
+        vec3 t2 = cross(nb, t1);
+        float h2 = tri(v_detail, tw, 32.0);
+        bump += ((tri(v_detail + t1 * 1.5, tw, 32.0) - h2) * t1 + (tri(v_detail + t2 * 1.5, tw, 32.0) - h2) * t2) * (4.0 / 1.5) * k2;
+        if (k3 > 0.0) {
+            float h3 = tri(v_detail, tw, 4.0);
+            bump += ((tri(v_detail + t1 * 0.2, tw, 4.0) - h3) * t1 + (tri(v_detail + t2 * 0.2, tw, 4.0) - h3) * t2) * (0.5 / 0.2) * k3;
+        }
+        if (k4 > 0.0) {
+            float h4 = tri(v_detail, tw, 0.5);
+            bump += ((tri(v_detail + t1 * 0.03, tw, 0.5) - h4) * t1 + (tri(v_detail + t2 * 0.03, tw, 0.5) - h4) * t2) * (0.06 / 0.03) * k4;
+        }
+        // shrubs stand up from the soil
+        bump *= 1.0 + scrub;
+        n = normalize(n - mat3(model) * bump * land);
+    }
     // the mosaic's land is a touch over-saturated and magenta next to photos
     // taken through the whole atmosphere: pull it towards a neutral tan
     float lum = dot(albedo, vec3(0.3, 0.55, 0.15));
@@ -470,7 +507,7 @@ void main() {
         float dk = length(v_world) * 0.001;
         // the last few km before the horizon are drawn by the sky pass, which
         // follows the true sphere (the mesh's flat edges fall short of it)
-        if (length(cross(ro, rd)) > atm_a.x - 6.0) discard;
+        if (length(cross(ro, rd)) > atm_a.x - atm_mext.w) discard;
         vec3 p = ro + rd * dk;
         vec3 sunc = sun_trans(p) * 1.25;
         if (atm_oz.w > 0.5) sunc *= cloud_shadow(p, dk * atm_cl.y);
@@ -562,6 +599,7 @@ impl Globes {
                     },
                 );
                 ctx.texture_generate_mipmaps(t);
+                anisotropic(ctx, t);
                 Some(t)
             };
             let dir = self.asset_dir.clone();
@@ -641,6 +679,7 @@ impl Globes {
                                 },
                             );
                             ctx.texture_generate_mipmaps(t);
+                anisotropic(ctx, t);
                             tex_up += 1;
                             Tex::Ready(t, frame)
                         }
@@ -927,6 +966,30 @@ impl Globes {
 }
 
 
+/// Sharp textures at grazing angles (ground seen from a few metres up): turn on
+/// anisotropic filtering where the driver has it, restoring the binding miniquad expects.
+#[allow(irrefutable_let_patterns)] // only one variant on some platforms
+pub fn anisotropic(ctx: &mut dyn RenderingBackend, t: TextureId) {
+    use macroquad::miniquad::gl::*;
+    const MAX_ANISOTROPY: u32 = 0x84FE;
+    const MAX_MAX_ANISOTROPY: u32 = 0x84FF;
+    if let RawId::OpenGl(id) = unsafe { ctx.texture_raw_id(t) } {
+        unsafe {
+            let mut prev: i32 = 0;
+            glGetIntegerv(0x8069, &mut prev); // TEXTURE_BINDING_2D
+            let mut maxi: i32 = 0;
+            glGetIntegerv(MAX_MAX_ANISOTROPY, &mut maxi);
+            let max = maxi as f32;
+            if max >= 2.0 {
+                glBindTexture(GL_TEXTURE_2D, id);
+                glTexParameterf(GL_TEXTURE_2D, MAX_ANISOTROPY, max.min(16.0));
+                glBindTexture(GL_TEXTURE_2D, prev as u32);
+            }
+            while glGetError() != 0 {}
+        }
+    }
+}
+
 /// 256² tiling fractal noise (R), mipmapped, repeat-wrapped.
 fn detail_texture(ctx: &mut dyn RenderingBackend) -> TextureId {
     const S: usize = 256;
@@ -980,5 +1043,6 @@ fn detail_texture(ctx: &mut dyn RenderingBackend) -> TextureId {
         },
     );
     ctx.texture_generate_mipmaps(t);
+                anisotropic(ctx, t);
     t
 }
