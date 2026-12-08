@@ -929,7 +929,9 @@ float cloud_density(vec3 p, float fp) {
         float core = med * 0.65 + cluster * 0.55;
         float hn2 = (h - CL_BOT) / (CL_TOP - 0.8 - CL_BOT);
         // towers narrow a little with height; billowy flanks from the cell noise
-        float tt = 1.0 - 0.6 * cbw + 0.12 * hn2;
+        // towers only over the strongest cores, with clear gaps (and the shallower
+        // field) between them: from orbit an ITCZ cluster is towers and anvils, not one slab
+        float tt = 1.08 - 0.45 * cbw + 0.12 * hn2;
         float tower = soft_ramp(core + 0.3 * (cell - 0.5), tt, tt + 0.1, spread * 0.5)
             * smoothstep(0.0, 0.03, hn2) * (1.0 - smoothstep(0.98, 1.0, hn2));
         // overshooting top: a dome above the anvil where the core is strongest
