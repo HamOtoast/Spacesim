@@ -73,7 +73,7 @@ impl AtmoParams {
                 ozone: [2.73e-3, 1.881e-3, 0.28e-3],
                 clouds: true,
                 exposure: 0.25,
-                ..p(8.0, 1.2, 100.0, [6.9e-3, 13.558e-3, 26.5e-3], [22.0e-3; 3], [24.5e-3; 3], 0.8)
+                ..p(8.0, 1.2, 100.0, [6.9e-3, 13.558e-3, 26.5e-3], [9.0e-3; 3], [10.0e-3; 3], 0.8)
             },
             // Venus: an unbroken deck of sulphuric-acid droplets 48-70 km up, under
             // a thin haze; pale cream and nearly featureless in visible light
@@ -235,7 +235,10 @@ fn cloud_noise() -> Vec<u8> {
                         let mut sl = vec![0u8; NOISE * NOISE * 4];
                         for y in 0..NOISE {
                             for x in 0..NOISE {
-                                let p = [x as f64 / NOISE as f64, y as f64 / NOISE as f64, z as f64 / NOISE as f64];
+                                // x, y: 63 periods + a copy of the first texel, so the shader's
+                                // bilinear lookup wraps without a seam at the tile edge (that
+                                // seam drew a faint grid through the cloud field)
+                                let p = [x as f64 / (NOISE - 1) as f64, y as f64 / (NOISE - 1) as f64, z as f64 / NOISE as f64];
                                 let mut pf = 0.0;
                                 let (mut amp, mut sum) = (1.0, 0.0);
                                 for o in 0..4 {
@@ -268,6 +271,12 @@ fn cloud_noise() -> Vec<u8> {
             .collect();
         hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
+    if std::env::var("NOISE_STATS").is_ok() {
+        let mut m = [0f64; 4];
+        for sl in &slices { for px in sl.1.chunks(4) { for c in 0..4 { m[c] += px[c] as f64; } } }
+        let n = (NOISE * NOISE * NOISE) as f64 * 255.0;
+        eprintln!("noise means {:?}", m.map(|v| v / n));
+    }
     for (z, sl) in slices {
         let (ox, oy) = ((z % 8) * NOISE, (z / 8) * NOISE);
         for y in 0..NOISE {
@@ -535,6 +544,23 @@ vec4 noise3(vec3 p) {
     return mix(texture2D(cnoise, o0 + uv), texture2D(cnoise, o1 + uv), f);
 }
 
+// Tiling-free noise: two samples at incommensurate scales and orientations,
+// cross-faded by a slow selector, with the blend's variance restored so the
+// contrast is the same everywhere. Breaks up the lattice the tiling texture
+// would otherwise repeat on, and mixes puff sizes (×1 and ×1.55).
+vec4 noise3x(vec3 p, float s, float tail) {
+    float w = smoothstep(0.3, 0.7, noise3(p / (s * 8.3) + vec3(0.5, 0.2, 0.9)).g);
+    vec4 a = vec4(0.0), b = vec4(0.0);
+    // (only where the two are actually blended does it cost both samples)
+    if (w < 0.999) a = noise3(p / s);
+    if (w > 0.001) b = noise3(mat3(0.36, 0.48, -0.8, -0.8, 0.6, 0.0, 0.48, 0.64, 0.6) * p / (s * 1.55) + vec3(0.31, 0.77, 0.13));
+    // (tail > 1: a blend of two is more Gaussian, with thinner tails, and the
+    // small-cumulus threshold lives in the upper tail)
+    float k = tail * inversesqrt(w * w + (1.0 - w) * (1.0 - w));
+    const vec4 mean = vec4(0.276, 0.477, 0.476, 0.474);   // channel means (NOISE_STATS=1)
+    return clamp(mean + (mix(a, b, w) - mean) * k, 0.0, 1.0);
+}
+
 // body-fixed position, moved by the winds (easterly trades, westerlies)
 vec3 wind_pos(vec3 p) {
     vec3 bf = (atm_body * vec4(p, 0.0)).xyz;
@@ -664,7 +690,7 @@ float cloud_density(vec3 p, float fp) {
     float fc = smoothstep(0.5, 2.5, fp);
     float cell = 0.5;
     if (fc < 1.0) {
-        vec4 n = noise3(bf / 22.0 + vec3(0.0, 0.0, atm_cl.x * 1e-6));
+        vec4 n = noise3x(bf + vec3(0.0, 0.0, atm_cl.x * 22e-6), 22.0, 1.0);
         float wl = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
         cell = mix(clamp(remap(n.r, wl - 1.0, 1.0, 0.0, 1.0), 0.0, 1.0), 0.5, fc);
     }
@@ -673,7 +699,7 @@ float cloud_density(vec3 p, float fp) {
     float spread = 0.32 * fc + 0.3 * smoothstep(2.0, 8.0, fp);
     float far = 0.0;   // how much of the result is an area average
     // ~15 km cells: stratocumulus cells, cumulonimbus clusters
-    vec4 nm = noise3(bf / 60.0 + vec3(3.0, 7.0, 1.0));
+    vec4 nm = noise3x(bf + vec3(180.0, 420.0, 60.0), 60.0, 1.0);
     float med = clamp(remap(nm.r, (nm.g * 0.6 + nm.b * 0.4) - 1.0, 1.0, 0.0, 1.0), 0.0, 1.0);
 
     // ---- fair-weather (trade) cumulus: ~1 km cells lined up in streets along the wind
@@ -682,7 +708,7 @@ float cloud_density(vec3 p, float fp) {
         float fs = smoothstep(0.35, 1.6, fp);
         float small = 0.5;
         if (fs < 1.0) {
-            vec4 ns = noise3(bf / 7.0 + vec3(9.0, 4.0, 2.0 + atm_cl.x * 3e-6));
+            vec4 ns = noise3x(bf + vec3(63.0, 28.0, 14.0 + atm_cl.x * 21e-6), 7.0, 1.12);
             small = mix(clamp(remap(ns.r, (ns.g * 0.6 + ns.b * 0.4) - 1.0, 1.0, 0.0, 1.0), 0.0, 1.0), 0.5, fs);
         }
         // roll vortices: bands ~6 km apart running east-west, broken every few tens of km
@@ -694,6 +720,10 @@ float cloud_density(vec3 p, float fp) {
         float st = noise3(vec3(along / 90.0, across / 14.0, 0.37)).r;
         float org = mix(0.5, roll * 0.55 + st * 0.6, 1.0 - smoothstep(0.6, 3.0, fp));
         cell = mix(cell, small * 0.95 + org * 0.35 - 0.15, fw);
+        // a sparse puff field's threshold sits in the noise's upper tail: a wide
+        // stand-in spread puts far too much mass above it, and from orbit the
+        // field turned into a grey near-overcast veil. Use the noise's real spread.
+        spread *= 1.0 - 0.6 * fw;
     }
     // between thunderstorm towers the shallow cumulus is scattered, not a sheet
     float cbw = smoothstep(0.68, 0.95, ty) * smoothstep(0.15, 0.5, cov);
@@ -710,9 +740,14 @@ float cloud_density(vec3 p, float fp) {
         // stratocumulus: closed cells ~15 km across, lumpy inside
         float x = mix(cluster * 0.45 + cell * 0.8, med * 0.55 + cell * 0.35 + 0.3, sc);
         // threshold rises with height: flat bases, rounded (cauliflower) domes
-        float thr = 0.98 - covs * 0.8 + mix(0.55 * hr * hr, 0.25 * hr, sc) + 0.08 * fw;
+        float near = 1.0 - smoothstep(0.06, 0.4, fp);
+        // (- 0.08 near: the deep erosion up close eats volume the far LOD keeps)
+        float thr = 0.98 - covs * 0.8 + mix(0.55 * hr * hr, 0.25 * hr, sc) + 0.08 * fw - 0.08 * near;
         // small cumulus have crisp edges: a narrow ramp
-        d = soft_ramp(x, thr, thr + mix(0.16, 0.07, fw), spread) * smoothstep(0.0, 0.05, hr);
+        // resolved up close the body ramps in gently (a density gradient from rim
+        // to core), so the detail noise below can carve whole cauliflower lobes
+        // out of it instead of only nibbling a razor-thin rim
+        d = soft_ramp(x, thr, thr + mix(mix(0.16, 0.07, fw), 0.4, near), spread) * smoothstep(0.0, 0.05, hr);
         far = fc;
     }
     // ---- cumulonimbus: wide towers to the tropopause, flat anvils spreading far
@@ -748,14 +783,17 @@ float cloud_density(vec3 p, float fp) {
     // ~300 m detail: wispy bases, billowy tops; fades out when sub-pixel
     float fd = smoothstep(0.06, 0.4, fp);
     if (fd < 1.0) {
-        vec4 n = noise3(bf / 3.0 + vec3(0.0, 0.0, atm_cl.x * 2e-5));
+        vec4 n = noise3x(bf + vec3(0.0, 0.0, atm_cl.x * 4e-5), 2.0, 1.0);
         float df = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
         // ~60 m curls on edges seen up close (from the ground or a plane)
         float ff = smoothstep(0.004, 0.03, fp);
         if (ff < 1.0) df = mix(df * 0.75 + noise3(bf / 0.55 + vec3(atm_cl.x * 1e-4)).g * 0.25, df, ff);
         // wispy at the base, billowy (cauliflower) further up
         df = mix(df, 1.0 - df, clamp(hr * 4.0, 0.0, 1.0));
-        float er = clamp(remap(d, df * 0.5, 1.0, 0.0, 1.0), 0.0, 1.0);
+        // deep erosion: rounded lobes (Worley spheres) bitten out of the gradient,
+        // then a narrow ramp so each lobe has a crisp, solid-looking surface
+        float er = clamp(remap(d, df * 0.85, 1.0, 0.0, 1.0), 0.0, 1.0);
+        er = smoothstep(0.0, 0.22, er);
         // resolved up close, a cumulus is far denser than its area average:
         // sharp edges and bright, solid-looking domes instead of soft smoke
         d = mix(er * 2.2, d * 0.82, fd);
@@ -765,7 +803,9 @@ float cloud_density(vec3 p, float fp) {
     if (far > 0.0 && cl_thin > 0.5) {
         float layer = max(top - CL_BOT, 0.8);
         float thin = -log(1.0 - 0.96 * clamp(d, 0.0, 1.0)) / (SIGMA * layer * 0.6);
-        d = mix(d, min(thin, d), far);
+        // ...but where the puffs merge into a solid mass (high cover) it has a top
+        // surface the sun shades and the eye sees, as in a photo: keep it dense
+        d = mix(d, min(thin, d), far * (1.0 - smoothstep(0.55, 0.9, d)));
     }
     return d;
 }
@@ -773,12 +813,16 @@ float cloud_density(vec3 p, float fp) {
 float light_od(vec3 p, float fp) {
     cl_thin = 0.0;
     float od = 0.0;
-    float stp = 0.18 * CL_S;
+    // starts fine and keeps the view's detail level for the first steps, so the
+    // billows on a cloud's top shadow each other (cauliflower relief) instead of
+    // the light seeing a smoothed blob
+    float stp = 0.06 * CL_S;
     vec3 q = p;
-    for (int j = 0; j < 6; j++) {
-        q += atm_sun.xyz * stp;
-        od += cloud_density(q, max(stp, fp)) * stp;
-        stp *= 1.7;
+    vec3 l = atm_sun.xyz;
+    for (int j = 0; j < 7; j++) {
+        q += l * stp;
+        od += cloud_density(q, max(fp, stp * 0.35)) * stp;
+        stp *= 1.8;
     }
     cl_thin = 1.0;
     return od * SIGMA;
@@ -793,8 +837,21 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
     float len = min(c1 - c0, 220.0 * CL_S);
     // steps grow in proportion to distance (a constant size on screen): tens of
     // metres in the cloud just overhead, kilometres near the horizon or from orbit
-    float c0s = max(c0, 0.4 * CL_S);
     bool above = length(ro) > atm_a.x + CL_TOP;
+    // from above, where the weather holds only low cloud (no fronts, no towers),
+    // start at the top of the low clouds instead of the shell top: the steps then
+    // go to the cumulus themselves (finer, less noisy) rather than to empty air
+    if (above && CL_KIND < 0.5) {
+        vec4 w0 = weather_at(wind_pos(ro + rd * c0));
+        vec4 w1 = weather_at(wind_pos(ro + rd * (c0 + len)));
+        float fr = max(w0.a, w1.a) * min(atm_mie.w, 1.5);
+        float ty = max(w0.g, w1.g);
+        if (fr < 0.02 && ty < 0.4) {
+            float tl = sphere_hit(ro, rd, atm_a.x + 3.9).x;
+            if (tl > c0 && tl < 1e8) { len -= tl - c0; c0 = tl; }
+        }
+    }
+    float c0s = max(c0, 0.4 * CL_S);
     float nsteps = above ? float(CL_STEPS) : float(CL_STEPS_MAX);
     float gr = pow((c0s + len) / c0s, 1.0 / nsteps) - 1.0;
     float t = c0 + max(c0s * gr, 0.02 * CL_S) * jitter;
@@ -825,16 +882,18 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
             float a = 1.0, b = 1.0, g = 1.0;
             for (int k = 0; k < 4; k++) {
                 ms += a * exp(-od * b) * (phase_hg(nu, 0.72 * g) * 0.7 + phase_hg(nu, -0.25 * g) * 0.3);
-                a *= 0.6; b *= 0.35; g *= 0.5;
+                a *= 0.5; b *= 0.4; g *= 0.5;
             }
             float powder = 1.0 - 0.8 * exp(-ext * 0.8 * CL_S);
             float hn = clamp((length(p) - atm_a.x - CL_BOT) / (6.0 * CL_S), 0.0, 1.0);
             float day = smoothstep(-0.12, 0.3, dot(normalize(p), atm_sun.xyz)) * atm_sun.w;
             // sky light from above, less of it deep inside and under the cloud
-            vec3 amb = (sky * (0.3 + 0.7 * hn) + vec3(0.2) * (1.0 - hn) * 0.3) * day * E_SUN * 0.04 * exp(-od * 0.08)
+            // (a cloud's shaded flanks are several times darker than its sunlit
+            // tops: that contrast is what makes a cloud field look 3-D from above)
+            vec3 amb = (sky * (0.3 + 0.7 * hn) + vec3(0.2) * (1.0 - hn) * 0.3) * day * E_SUN * 0.02 * exp(-od * 0.12)
                 // light bounced off the ground and the cloud field lights the bases grey, not black
-                + vec3(0.9, 0.9, 0.85) * day * E_SUN * 0.012 * (1.0 - hn);
-            vec3 S = (sunc * ms * powder * 2.4 + amb) * 1.3;
+                + vec3(0.9, 0.9, 0.85) * day * E_SUN * 0.004 * (1.0 - hn);
+            vec3 S = (sunc * ms * powder * 2.9 + amb) * 1.0;
             float tr = exp(-ext * dt);
             float w = T * (1.0 - tr);
             L += S * alb * w;
@@ -1070,7 +1129,9 @@ void main() {
     vec4 cur = vec4(0.0, 0.0, 0.0, 1.0);
     if (top.y > 0.0) {
         float tc;
-        cur = cloud_layer(ro, rd, min(tb, top.y), fract(ign(px) + rs.w), tc);
+        // (jitter from this buffer's own pixel grid: IGN sampled every k-th
+        // full-res pixel aliases into a cross-hatch on the clouds)
+        cur = cloud_layer(ro, rd, min(tb, top.y), fract(ign(lp + rs2.zw * 5.0) + rs.w), tc);
         if (!(all(greaterThan(cur, vec4(-1e4))) && all(lessThan(cur, vec4(1e4))))) cur = vec4(0.0, 0.0, 0.0, 1.0);
     }
     float ta = clamp(cur.a, 0.0, 1.0);

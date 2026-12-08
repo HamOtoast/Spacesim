@@ -23,6 +23,7 @@ mod hud;
 mod map;
 mod menu;
 mod render;
+mod scatter;
 mod ship;
 
 use macroquad::prelude::*;
@@ -427,10 +428,12 @@ impl App {
         let (y, p) = (self.cam_yaw.to_radians(), self.cam_pitch.to_radians());
         let dir = -fwd * (p.cos() * y.cos()) + right * (p.cos() * y.sin()) + up * p.sin();
         let mut cam = target + dir * self.cam_dist;
-        // never under the ground: lift the camera to 1.5 m above the terrain below it
+        // never under the ground: lift the camera above the terrain below it (5 m:
+        // the drawn mesh between its vertices can sit a few metres above the
+        // sampled height, and from 1.5 m a low camera looked up from inside it)
         let b = self.sys().body(v.frame);
         if b.crush_altitude.is_none() {
-            let floor = b.radius + self.sys().surface_height_at(v.frame, cam, self.universe.time) + 1.5;
+            let floor = b.radius + self.sys().surface_height_at(v.frame, cam, self.universe.time) + 5.0;
             if cam.length() < floor {
                 cam = cam.normalize() * floor;
             }
@@ -610,6 +613,7 @@ async fn main() {
     app.menu = menu::Menu::new(app.target_idx);
     let mut globes = globe::Globes::new(dir.as_deref());
     let earth_terrain = app.universe.systems[0].body(earth).terrain.clone();
+    let mut scatter = scatter::Scatter::new();
     let mut atmos = atmo::Atmospheres::new(earth_terrain.as_deref(), dir.as_deref());
     // which Earth dataset tools/earthdata built (a pyramid without a marker is a --full one)
     let earth_quality = dir.as_ref().filter(|d| d.join("earth/pyramid.txt").exists()).map(|d| {
@@ -684,6 +688,8 @@ async fn main() {
         // pass B: true scale (LOD globe of the nearest solid body + the ship)
         Renderer::clear_depth();
         globes.release_except(info.globe);
+        // (globe body, its centre relative to the camera, its orientation) for the ground scatter
+        let mut ground_ctx = None;
         if let Some(gid) = info.globe {
             let sys = &app.universe.systems[0];
             let pos = sys.positions_relative_to(frame_body, t);
@@ -700,6 +706,7 @@ async fn main() {
             });
             let vis = if eclipse { 0.15 } else { 1.0 };
             let rot = b.rotation.orientation(t);
+            ground_ctx = Some((gid, rel, rot));
             let sun_ang = sys.body(StarSystem::ROOT).radius / (pos[0] - pos[gid.0]).length();
             let mut af = if app.map_mode { None } else { atmos.frame(gid, b, -rel, rot, sun, vis, sun_ang, t.as_f64(), &view) };
             if let Some(f) = af.as_mut() {
@@ -769,6 +776,17 @@ async fn main() {
                 let h = fb.radius + app.sys().surface_height_at(frame_body, ship_pos, t);
                 (up, up.dot(up * h - cam))
             });
+            // grass, shrubs, trees and rocks around the camera
+            if let Some((gid, rel, rot)) = ground_ctx.filter(|_| !app.map_mode) {
+                let gb = app.sys().body(gid);
+                let inv = rot.conjugate();
+                let ship_bf = (gid == frame_body).then(|| inv.rotate(ship_pos));
+                let exposure = atmo::AtmoParams::of(gb).map(|p| p.exposure);
+                scatter.draw(gb, inv.rotate(-rel), rel, rot, ship_bf, sun_dir, sun_light, ambient, exposure);
+                // (macroquad batches the scatter: flush it now, so it lands before the
+                // ship, which then paints over any of its cast-shadow quads)
+                unsafe { get_internal_gl() }.flush();
+            }
             ship_model.draw(app.vessel(), cam, sun_dir, sun_light, ambient, (down, shine), pressure, ground);
         }
         set_default_camera();
