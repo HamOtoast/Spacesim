@@ -670,8 +670,11 @@ void scatter(vec3 ro, vec3 rd, float ta, float tb, out vec3 L, out vec3 T) {
         vec3 st = sun_trans(p);
         // (+ an isotropic share for the aerosol: multiple scattering in haze spreads
         // light to all angles, so distant land fades into a bright veil sideways to
-        // the sun too, not only in the forward lobe)
-        vec3 S = E_SUN * (st * (sr * pr + sm * (pm + 0.05)) + (sr + sm) * (st * 0.03 + 0.0015 * atm_sun.w * max(dot(normalize(p), atm_sun.xyz) + 0.2, 0.0)));
+        // the sun too, not only in the forward lobe. It grows with the haze already
+        // crossed: thin haze (looking down from an airliner) scatters once, and a
+        // fixed share drew a milky veil over the land there)
+        float iso = 0.08 * (1.0 - T.r);
+        vec3 S = E_SUN * (st * (sr * pr + sm * (pm + iso)) + (sr + sm) * (st * 0.03 + 0.0015 * atm_sun.w * max(dot(normalize(p), atm_sun.xyz) + 0.2, 0.0)));
         vec3 tr = exp(-ext * dt);
         L += T * (S - S * tr) / max(ext, vec3(1e-8));
         T *= tr;
