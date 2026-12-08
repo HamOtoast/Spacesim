@@ -1073,7 +1073,7 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
                 // light bounced off the ground and the cloud field lights the bases grey, not black
                 + vec3(0.9, 0.9, 0.85) * day * E_SUN * 0.004 * (1.0 - hn);
             // (sunlit tops of real cumulus sit at the white point: 245-255 in a photo)
-            vec3 S = sunc * ms * powder * 3.5 + amb;
+            vec3 S = sunc * ms * powder * 4.2 + amb;
             float tr = exp(-ext * dt);
             float w = T * (1.0 - tr);
             L += S * alb * w;

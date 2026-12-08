@@ -525,6 +525,10 @@ void main() {
     albedo *= 1.0 - (0.36 * bright + 0.15 * smoothstep(0.16, 0.4, lum)) * land;
     // ...but darker land (forest, savanna, laterite) came out cold and lost under
     // the haze next to photos (Madagascar read blue-grey, R < B): lift and warm it
+    // red soils (Australia, Sahel, Namib) under blue haze came out mauve: shift them
+    // towards the orange-brown of the photos (less blue, a touch more green)
+    float redsoil = clamp((albedo.r - albedo.b) * 3.0 - 0.15, 0.0, 1.0) * land;
+    albedo *= vec3(1.0, 1.0 + 0.06 * redsoil, 1.0 - 0.28 * redsoil);
     float dark = 1.0 - smoothstep(0.12, 0.3, lum);
     albedo *= mix(vec3(1.0), vec3(1.18, 1.1, 0.9), dark * land);
     float water = 0.0;
