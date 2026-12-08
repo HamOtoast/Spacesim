@@ -247,6 +247,7 @@ attribute vec4 normal;
 varying lowp vec4 color;
 varying highp vec3 vnormal;
 varying highp vec3 vpos;
+varying highp vec3 vlp;
 uniform mat4 Model;
 uniform mat4 Projection;
 uniform vec4 up;    // xyz: local vertical (world), w: 1 = shadow pass
@@ -263,6 +264,7 @@ void main() {
     gl_Position.z = (log2(max(1e-6, 1.0 + gl_Position.w)) * 0.060206 - 1.0) * gl_Position.w;
     color = color0 / 255.0;
     vpos = wp;
+    vlp = position;
 }"#;
 
 const FS: &str = r#"#version 100
@@ -270,11 +272,19 @@ precision highp float;
 varying lowp vec4 color;
 varying highp vec3 vnormal;
 varying highp vec3 vpos;
+varying highp vec3 vlp;
 uniform vec4 up;
 uniform vec4 sun;        // w: sunlight (0 in shadow / at night)
 uniform vec3 sun_light;
 uniform vec3 ambient;
 uniform vec4 tone;       // x: 1 = filmic (bodies with air), y: exposure scale, z: cast-shadow darkness, w: fade distance
+float h3(vec3 p) { return fract(sin(dot(floor(p), vec3(127.1, 311.7, 74.7))) * 43758.5453); }
+float vn(vec3 p) {
+    vec3 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(h3(i), h3(i + vec3(1, 0, 0)), f.x), mix(h3(i + vec3(0, 1, 0)), h3(i + vec3(1, 1, 0)), f.x), f.y),
+               mix(mix(h3(i + vec3(0, 0, 1)), h3(i + vec3(1, 0, 1)), f.x), mix(h3(i + vec3(0, 1, 1)), h3(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+}
 void main() {
     float fade = 1.0 - smoothstep(tone.w * 0.85, tone.w, length(vpos));
     if (up.w > 0.5) {
@@ -285,12 +295,21 @@ void main() {
     vec3 v = normalize(-vpos);
     if (dot(n, v) < 0.0) n = -n;
     vec3 l = sun.xyz;
-    float lam = max(dot(n, l), 0.0);
+    // foliage: leaf clusters (~25 cm) with dark gaps between them and single
+    // leaves (~6 cm) catching the sun, fading out where a leaf is sub-pixel
+    float dist = length(vpos);
+    float leafk = (1.0 - smoothstep(25.0, 90.0, dist)) * step(0.5, color.a);
+    float cl = vn(vlp * 4.0) * 0.6 + vn(vlp * 9.0 + 3.1) * 0.4;
+    float lf = vn(vlp * 17.0 + 7.3);
+    float gap = mix(1.0, smoothstep(0.25, 0.7, cl) * 0.75 + 0.25, leafk);
+    vec3 g = vec3(vn(vlp * 17.0 + vec3(7.4, 7.3, 7.3)), vn(vlp * 17.0 + vec3(7.3, 7.4, 7.3)), vn(vlp * 17.0 + vec3(7.3, 7.3, 7.4))) - lf;
+    n = normalize(n + g * 6.0 * leafk);
+    float lam = max(dot(n, l), 0.0) * gap;
     // leaves and blades pass light through (translucency in colour alpha)
     float trans = color.a;
     float wrap = clamp((dot(n, l) + 0.5) / 1.5, 0.0, 1.0);
     float k = mix(lam, wrap * 0.85, trans * 0.6);
-    vec3 base = pow(color.rgb, vec3(2.2));
+    vec3 base = pow(color.rgb, vec3(2.2)) * mix(1.0, 0.75 + 0.5 * lf, leafk) * mix(1.0, gap, 0.6);
     float sky = 0.55 + 0.45 * max(dot(n, up.xyz), 0.0);
     vec3 c = base * (sun_light * 1.14 * k + ambient * sky);
     vec3 outc;
