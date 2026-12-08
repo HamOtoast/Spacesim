@@ -902,7 +902,7 @@ float cloud_density(vec3 p, float fp) {
         // N(D) ~ D^-2): mesoscale lifting decides where puffs merge into large
         // clumps and where clear gaps open, the small cells only shape them.
         // (small cells alone drew an even salt-and-pepper field of dots)
-        cell = mix(cell, small * 0.55 + org * 0.22 + med * 0.4 + cluster * 0.25 - 0.2, fw);
+        cell = mix(cell, small * 0.42 + org * 0.18 + med * 0.5 + cluster * 0.35 - 0.24, fw);
         // a sparse puff field's threshold sits in the noise's upper tail: a wide
         // stand-in spread puts far too much mass above it, and from orbit the
         // field turned into a grey near-overcast veil. Use the noise's real spread.
