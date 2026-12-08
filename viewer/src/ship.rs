@@ -182,12 +182,13 @@ void main() {
     vec3 fill = fill_color * w * w * 1.3;
     // linear lighting of the sRGB base colour, re-encoded for display
     vec3 base = pow(color.rgb * tint, vec3(2.2));
-    vec3 c = base * (ambient + fill + d * 1.1) * (1.0 - 0.55 * metal) + spec;
+    // polished aluminium is mostly mirror: little diffuse, the planet and the sun reflected
+    vec3 c = base * (ambient + fill + d * 1.1) * (1.0 - 0.72 * metal) + spec;
     // polished metal and foil mirror their surroundings: sky (or space) above the
     // horizon, the lit planet below it; stronger at grazing angles (Fresnel)
     vec3 rf = reflect(-v, n);
     float below = smoothstep(-0.05, 0.05, dot(rf, fill_dir));
-    vec3 env = mix(ambient * 1.6, fill_color * 1.4 + ambient * 0.3, below);
+    vec3 env = mix(ambient * 1.6, fill_color * 2.6 + ambient * 0.3, below);
     float fres = 0.5 + 0.5 * pow(1.0 - max(dot(n, v), 0.0), 4.0);
     c += env * base * metal * fres;
     gl_FragColor = vec4(pow(1.0 - exp(-c * 1.1), vec3(1.0 / 2.2)), 1.0);
