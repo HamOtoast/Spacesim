@@ -917,7 +917,11 @@ float cloud_density(vec3 p, float fp) {
     float topk = ty < 0.35 ? mix(2.2, 3.4, ty / 0.35) : mix(3.4, CL_TOP - 0.4, smoothstep(0.35, 1.0, ty));
     // towers grow out of the strongest clusters
     float top = CL_BOT + (topk - CL_BOT) * mix(1.0, 0.45 + 0.75 * cluster, smoothstep(0.3, 0.6, ty));
-    float hr = (h - CL_BOT) / (top - CL_BOT);
+    // cloud bases vary a few hundred metres from cloud to cloud and cluster to
+    // cluster (moisture and lift differ): at one exact height, distant bases merged
+    // into a single ruler-straight dark line along the horizon
+    float bvar = 0.35 * (med - 0.5) + 0.25 * (cell - 0.5);
+    float hr = (h - CL_BOT - bvar) / (top - CL_BOT - bvar);
     if (hr < 1.0 && cov > 0.02) {
         float sc = 1.0 - smoothstep(0.0, 0.35, ty);   // stratocumulus: flat lumpy deck
         // stratocumulus: closed cells ~15 km across, lumpy inside
