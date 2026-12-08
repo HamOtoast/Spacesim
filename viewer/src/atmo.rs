@@ -674,7 +674,7 @@ void scatter(vec3 ro, vec3 rd, float ta, float tb, out vec3 L, out vec3 T) {
         // crossed: thin haze (looking down from an airliner) scatters once, and a
         // fixed share drew a milky veil over the land there)
         float iso = 0.08 * (1.0 - T.r);
-        vec3 S = E_SUN * (st * (sr * pr + sm * (pm + iso)) + (sr + sm) * (st * 0.03 + 0.0015 * atm_sun.w * max(dot(normalize(p), atm_sun.xyz) + 0.2, 0.0)));
+        vec3 S = E_SUN * (st * (sr * pr + sm * (pm + iso)) + (sr + sm) * (st * 0.015 + 0.0015 * atm_sun.w * max(dot(normalize(p), atm_sun.xyz) + 0.2, 0.0)));
         vec3 tr = exp(-ext * dt);
         L += T * (S - S * tr) / max(ext, vec3(1e-8));
         T *= tr;
@@ -1319,7 +1319,7 @@ void main() {
         // sea, or (over land, from the climate map) a dry-grass tone, so the
         // slivers this shows through between terrain patches do not read as lines
         float landf = CL_KIND < 0.5 ? climate_at((atm_body * vec4(p, 0.0)).xyz).a : 0.0;
-        vec3 gcol = mix(vec3(0.044, 0.095, 0.142), vec3(0.36, 0.32, 0.2), landf);
+        vec3 gcol = mix(vec3(0.036, 0.08, 0.125), vec3(0.36, 0.32, 0.2), landf);
         vec3 gc = pow(gcol, vec3(2.2)) * (sun_trans(p) * 1.25 * max(geo, 0.0) + sky);
         col = tonemap(L + gc * T * GROUND_K);
         tr = 0.0;
@@ -1449,6 +1449,11 @@ void main() {
     bool fresh = all(equal(sub, rs2.zw)) && own.a >= 0.0;
     vec4 mean = n > 0.0 ? m1 / n : vec4(0.0, 0.0, 0.0, 1.0);
     vec4 sd = n > 0.0 ? sqrt(max(m2 / n - mean * mean, vec4(0.0))) : vec4(0.0);
+    // in thin, nearly uniform cloud (open sea from orbit) the march's per-texel
+    // noise is larger than the real structure and read as a 2x2 checker:
+    // there, take the neighbourhood mean instead of the lone fresh sample
+    float flat_ = 1.0 - smoothstep(0.004, 0.03, sd.a);
+    own = mix(own, mean, 0.8 * flat_);
     vec4 outc = fresh ? own : mean;
     if (pcam.w > 0.5) {
         vec2 cs = cloud_span(ro, rd, tb);
@@ -1467,6 +1472,7 @@ void main() {
                         h = clamp(h, lo, hi);
                     }
                     outc = fresh ? mix(h, own, rs.w) : h;
+                    outc = mix(outc, mix(outc, mean, 0.5), flat_);
                     float r = ign(gl_FragCoord.yx + rs2.zw * 7.0) - 0.5;
                     outc.rgb += r * max(outc.rgb, vec3(1e-3)) * 2e-3;
                     outc.a += r * 2e-3;
@@ -1740,6 +1746,10 @@ impl Atmospheres {
         let light = self.shade * smoothstep32(0.0, 0.5, geo).max(0.05);
         let meter = if p.clouds && p.cloud[3] < 0.5 { 1.0 + low * (1.0 / (0.5 + 0.5 * light) - 1.0).min(1.0) } else { 1.0 };
         let night = night * meter;
+        // from orbit the camera sees mostly the bright blue path radiance over a dark sea:
+        // astronaut photos are exposed a little shorter than a ground shot
+        let high = if p.clouds && p.cloud[3] < 0.5 { smoothstep32(20.0, 120.0, (c.length() - p.ground as f64) as f32) } else { 0.0 };
+        let night = night * (1.0 - 0.14 * high);
         self.exp_scale = night;
         let coverage = std::env::var("VIEWER_CLOUDS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
         let u = AtmoU {

@@ -534,7 +534,7 @@ void main() {
     float water = 0.0;
     if (flags.y > 0.5) {
         // open sea: deep water drawn here (the imagery only has the shallows)
-        vec3 deep = vec3(0.044, 0.095, 0.142);
+        vec3 deep = vec3(0.036, 0.08, 0.125);
         albedo = mix(albedo, deep, smoothstep(40.0, 160.0, depth));
         water = smoothstep(-1.0, 3.0, depth);
     }
