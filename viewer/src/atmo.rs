@@ -1180,9 +1180,9 @@ vec4 cloud_buffer(bool ground) {
 vec3 airglow(vec3 ro, vec3 rd, float tmax, float jitter) {
     if (CL_KIND > 0.5 || atm_oz.w < 0.5) return vec3(0.0);
     float R = atm_a.x + 95.0;
-    vec2 o = sphere_hit(ro, rd, R + 9.0);
+    vec2 o = sphere_hit(ro, rd, R + 6.0);
     if (o.y <= 0.0) return vec3(0.0);
-    vec2 i = sphere_hit(ro, rd, R - 9.0);
+    vec2 i = sphere_hit(ro, rd, R - 6.0);
     float acc = 0.0;
     for (int seg = 0; seg < 2; seg++) {
         // the parts of the ray inside the shell: in front of the inner sphere and beyond it
@@ -1190,13 +1190,14 @@ vec3 airglow(vec3 ro, vec3 rd, float tmax, float jitter) {
         float t1 = seg == 0 ? (i.y > 0.0 ? i.x : o.y) : (i.y > 0.0 ? o.y : 0.0);
         t1 = min(t1, tmax);
         if (t1 <= t0) continue;
-        float dt = (t1 - t0) / 12.0;
-        for (int k = 0; k < 12; k++) {
+        float dt = (t1 - t0) / 16.0;
+        for (int k = 0; k < 16; k++) {
             float h = length(ro + rd * (t0 + dt * (float(k) + jitter))) - R;
-            acc += exp(-h * h / 18.0) * dt;
+            // (a ~5 km thick layer: seen edge-on it is a thin line, not a band)
+            acc += exp(-h * h / 6.0) * dt;
         }
     }
-    return vec3(0.30, 1.0, 0.36) * acc * 2.2e-5;
+    return vec3(0.30, 1.0, 0.36) * acc * 3.2e-5;
 }
 
 void render_ray(vec3 ro, vec3 rd, float tmax, float jitter, out vec3 L, out vec3 T) {
