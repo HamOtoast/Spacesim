@@ -1432,6 +1432,28 @@ vec4 history(vec2 uv, bool ground) {
     if (wsum < 0.05) return vec4(0.0, 0.0, 0.0, -1.0);
     return acc / wsum;
 }
+// this frame's low-res result interpolated at full-res pixel px: texel lp holds the
+// ray through pixel lp*k + rs2.zw, so weight the four texels around (px - rs2.zw)/k
+// (a block-constant pick drew every cloud edge as k x k stair-steps)
+vec4 upsample(vec2 px, bool ground) {
+    vec2 lp = (px - rs2.zw) / rs.z;
+    vec2 i = floor(lp);
+    vec2 f = lp - i;
+    vec4 acc = vec4(0.0);
+    float wsum = 0.0;
+    for (int k = 0; k < 4; k++) {
+        vec2 o = vec2(mod(float(k), 2.0), floor(float(k) / 2.0));
+        vec4 c = texture2D(ccur, (clamp(i + o, vec2(0.0), rs2.xy - 1.0) + 0.5) / rs2.xy);
+        bool g;
+        c = dec(c, g);
+        if (g != ground || c.a < 0.0) continue;
+        float w = (o.x > 0.5 ? f.x : 1.0 - f.x) * (o.y > 0.5 ? f.y : 1.0 - f.y) + 1e-4;
+        acc += c * w;
+        wsum += w;
+    }
+    if (wsum < 0.02) return vec4(0.0, 0.0, 0.0, -1.0);
+    return acc / wsum;
+}
 void main() {
     vec2 px = floor(gl_FragCoord.xy);
     vec2 ndc = (px + 0.5) / rs.xy * 2.0 - 1.0;
@@ -1466,7 +1488,9 @@ void main() {
     // there, take the neighbourhood mean instead of the lone fresh sample
     float flat_ = 1.0 - smoothstep(0.004, 0.03, sd.a);
     own = mix(own, mean, 0.8 * flat_);
-    vec4 outc = fresh ? own : mean;
+    vec4 up = upsample(px, ground);
+    if (up.a < 0.0) up = mean;
+    vec4 outc = fresh ? own : up;
     if (pcam.w > 0.5) {
         vec2 cs = cloud_span(ro, rd, tb);
         float d = cs.y > cs.x ? 0.5 * (cs.x + cs.y) : 1e4;
@@ -1479,11 +1503,13 @@ void main() {
                 if (h.a >= 0.0) {
                     if (n > 0.0) {
                         // variance clipping: keep history within what the fresh samples allow
-                        vec4 lo = mean - sd * 1.5 - vec4(vec3(0.01), 0.02);
-                        vec4 hi = mean + sd * 1.5 + vec4(vec3(0.01), 0.02);
+                        vec4 lo = min(mean, up) - sd * 1.5 - vec4(vec3(0.01), 0.02);
+                        vec4 hi = max(mean, up) + sd * 1.5 + vec4(vec3(0.01), 0.02);
                         h = clamp(h, lo, hi);
                     }
-                    outc = fresh ? mix(h, own, rs.w) : h;
+                    // (non-fresh pixels lean a little on the smooth upsample too, so a
+                    // still camera does not freeze the history's blocks in place)
+                    outc = fresh ? mix(h, own, rs.w) : mix(h, up, rs.w * 0.5);
                     outc = mix(outc, mix(outc, mean, 0.5), flat_);
                     float r = ign(gl_FragCoord.yx + rs2.zw * 7.0) - 0.5;
                     outc.rgb += r * max(outc.rgb, vec3(1e-3)) * 2e-3;
