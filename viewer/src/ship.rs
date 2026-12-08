@@ -169,7 +169,7 @@ void main() {
         vec2 g = vec2(vnoise(q) - vnoise(q + vec2(0.37, 0.0)), vnoise(q) - vnoise(q + vec2(0.0, 0.37)));
         vec2 g2 = vec2(vnoise(q * 3.1 + 7.0) - 0.5, vnoise(q * 2.7 + 3.0) - 0.5);
         vec3 t1 = normalize(vec3(-lpos.z, 0.0, lpos.x) + 1e-5);
-        n = normalize(n + (g.x * 0.6 + g2.x * 0.12) * fine * t1 + (g.y * 0.6 + g2.y * 0.12) * fine * normalize(cross(n, t1)));
+        n = normalize(n + (g.x * 0.3 + g2.x * 0.08) * fine * t1 + (g.y * 0.3 + g2.y * 0.08) * fine * normalize(cross(n, t1)));
         // strips of tape run up the cone
         float strip = abs(fract(sp.x / 0.3) - 0.5) * 0.3;
         tint *= 1.0 - (1.0 - smoothstep(0.0, lw, strip)) * 0.25 * la * fine;
