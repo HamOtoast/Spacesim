@@ -975,7 +975,10 @@ float cloud_density(vec3 p, float fp) {
         float thin = -log(1.0 - 0.96 * clamp(d, 0.0, 1.0)) / (SIGMA * layer * 0.6);
         // ...but where the puffs merge into a solid mass (high cover) it has a top
         // surface the sun shades and the eye sees, as in a photo: keep it dense
-        d = mix(d, min(thin, d), far * (1.0 - smoothstep(0.55, 0.9, d)));
+        // only sparse fields thin out: a broken deck seen from orbit keeps its
+        // body (thinned plates inside it drew flat grey "leopard spots")
+        float sparse = max(fw, 1.0 - smoothstep(0.25, 0.55, cov));
+        d = mix(d, min(thin, d), far * sparse * (1.0 - smoothstep(0.4, 0.75, d)));
     }
     return d;
 }
@@ -1157,8 +1160,32 @@ vec4 cloud_buffer(bool ground) {
 }
 
 // everything between the camera and distance tmax along rd: luminance and transmittance
+// Earth's airglow: the oxygen green line, a thin shell ~95 km up that glows all
+// night. Seen edge-on it is the faint green band over the limb in night photos.
+vec3 airglow(vec3 ro, vec3 rd, float tmax, float jitter) {
+    if (CL_KIND > 0.5 || atm_oz.w < 0.5) return vec3(0.0);
+    float R = atm_a.x + 95.0;
+    vec2 o = sphere_hit(ro, rd, R + 9.0);
+    if (o.y <= 0.0) return vec3(0.0);
+    vec2 i = sphere_hit(ro, rd, R - 9.0);
+    float acc = 0.0;
+    for (int seg = 0; seg < 2; seg++) {
+        // the parts of the ray inside the shell: in front of the inner sphere and beyond it
+        float t0 = seg == 0 ? max(o.x, 0.0) : max(i.y, 0.0);
+        float t1 = seg == 0 ? (i.y > 0.0 ? i.x : o.y) : (i.y > 0.0 ? o.y : 0.0);
+        t1 = min(t1, tmax);
+        if (t1 <= t0) continue;
+        float dt = (t1 - t0) / 12.0;
+        for (int k = 0; k < 12; k++) {
+            float h = length(ro + rd * (t0 + dt * (float(k) + jitter))) - R;
+            acc += exp(-h * h / 18.0) * dt;
+        }
+    }
+    return vec3(0.30, 1.0, 0.36) * acc * 2.2e-5;
+}
+
 void render_ray(vec3 ro, vec3 rd, float tmax, float jitter, out vec3 L, out vec3 T) {
-    L = vec3(0.0);
+    L = airglow(ro, rd, tmax, jitter);
     T = vec3(1.0);
     vec2 top = sphere_hit(ro, rd, atm_a.y);
     if (top.y <= 0.0) return;
@@ -1188,7 +1215,7 @@ void render_ray(vec3 ro, vec3 rd, float tmax, float jitter, out vec3 L, out vec3
     vec3 L1, T1, L2, T2;
     scatter(ro, rd, ta, split, L1, T1);
     scatter(ro, rd, split, tb, L2, T2);
-    L = L1 + T1 * (cl.rgb + cl.a * L2);
+    L += L1 + T1 * (cl.rgb + cl.a * L2);
     T = T1 * cl.a * T2;
 }
 
@@ -1665,6 +1692,11 @@ impl Atmospheres {
             Vec4::new(bz.x as f32, bz.y as f32, bz.z as f32, 0.0),
             Vec4::new(0.0, 0.0, 0.0, 1.0),
         );
+        // a camera on the night side exposes for the night (an astronaut's night
+        // photo is a long, high-ISO exposure): the airglow, the twilight arc and
+        // city lights show, as in the ISS night photography
+        let geo = c.normalize_or_zero().dot(sun) as f32;
+        let night = if p.clouds && p.cloud[3] < 0.5 { 1.0 + 11.0 * smoothstep32(0.12, -0.3, geo) } else { 1.0 };
         let coverage = std::env::var("VIEWER_CLOUDS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
         let u = AtmoU {
             a: [p.ground, p.top, p.h_r, p.h_m],
@@ -1675,13 +1707,13 @@ impl Atmospheres {
             // ground the gap is metres, from orbit kilometres
             mext: [p.mie_ext[0], p.mie_ext[1], p.mie_ext[2], ((c.length() - p.ground as f64) * 0.02).clamp(0.01, 6.0) as f32],
             oz: [p.ozone[0], p.ozone[1], p.ozone[2], if p.clouds && coverage > 0.0 { 1.0 } else { 0.0 }],
-            cam: [c.x as f32, c.y as f32, c.z as f32, p.exposure],
+            cam: [c.x as f32, c.y as f32, c.z as f32, p.exposure * night],
             sun: [sun.x as f32, sun.y as f32, sun.z as f32, sun_visible],
             body,
             cl: [(time.rem_euclid(864_000.0)) as f32, 2.0 * (view.fovy * 0.5).tan() / window::screen_size().1, sun_ang_radius as f32, 0.0],
             cld: p.cloud,
             mode: [0.0; 4],
-            q: [crate::gfx::get().cloud_steps, 1.0, 0.0, 0.0],
+            q: [crate::gfx::get().cloud_steps, 1.0, night, 0.0],
         };
         // gas giants and Venus: the cloud layer's colours come from the body's map
         let weather = if p.cloud[3] > 0.5 { self.albedo_map(b) } else { self.weather };
@@ -1849,4 +1881,9 @@ impl AtmoU {
             q: [1.0, 1.0, 0.0, 0.0],
         }
     }
+}
+
+fn smoothstep32(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }

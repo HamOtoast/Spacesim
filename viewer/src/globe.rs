@@ -521,8 +521,12 @@ void main() {
     float bright = smoothstep(0.28, 0.6, lum);
     // (towards a warm grey a little short of blue: the haze in front adds the blue,
     // and red land plus blue haze otherwise reads magenta)
-    albedo = mix(albedo, vec3(lum) * vec3(1.04, 1.0, 0.86), (0.2 + 0.3 * pink + 0.3 * bright) * land);
+    albedo = mix(albedo, vec3(lum) * vec3(1.08, 0.98, 0.82), (0.08 + 0.2 * pink + 0.15 * bright) * land);
     albedo *= 1.0 - (0.36 * bright + 0.15 * smoothstep(0.16, 0.4, lum)) * land;
+    // ...but darker land (forest, savanna, laterite) came out cold and lost under
+    // the haze next to photos (Madagascar read blue-grey, R < B): lift and warm it
+    float dark = 1.0 - smoothstep(0.12, 0.3, lum);
+    albedo *= mix(vec3(1.0), vec3(1.18, 1.1, 0.9), dark * land);
     float water = 0.0;
     if (flags.y > 0.5) {
         // open sea: deep water drawn here (the imagery only has the shallows)
@@ -535,7 +539,19 @@ void main() {
     float geo = dot(up, l);
     vec3 hv = normalize(l + v);
     float nh = max(dot(up, hv), 0.0);
-    float glint = water * (pow(nh, 300.0) * 1.1 + pow(nh, 30.0) * 0.05);
+    // sun glint off a wind-roughened sea (Beckmann facets): the roughness varies
+    // over tens to hundreds of km with the wind, so the glint is a mottled,
+    // stretched patch with calm slicks shining brightest, not a smooth disc
+    float glint = 0.0;
+    if (water > 0.0) {
+        float rn = tri(v_bf, tw, 70000.0) * 0.55 + tri(v_bf, tw, 260000.0) * 0.45;
+        float rf = tri(v_bf, tw, 9000.0);
+        float m = mix(0.06, 0.17, clamp((rn - 0.5) * 1.6 + 0.5 + (rf - 0.5) * 0.15, 0.0, 1.0));
+        float c2 = max(nh * nh, 1e-4);
+        float beck = exp(-(1.0 - c2) / (c2 * m * m)) / (3.14159 * m * m * c2 * c2);
+        float fr = 0.02 + 0.98 * pow(1.0 - max(dot(v, hv), 0.0), 5.0);
+        glint = water * beck * fr / (4.0 * max(dot(up, v), 0.08)) * 4.0 * max(geo, 0.0);
+    }
     vec3 c;
     vec3 L = vec3(0.0), T = vec3(1.0);
     if (flags.z > 0.5) {
@@ -568,7 +584,8 @@ void main() {
         vec3 bf = normalize(v_bf);
         vec2 nuv = vec2(fract(atan(bf.y, bf.x) / 6.2831853 + 1.0), 0.5 - asin(clamp(bf.z, -1.0, 1.0)) / 3.1415927);
         vec3 lights = texture2D(night, nuv).rgb;
-        c += vec3(1.0, 0.78, 0.5) * lights * lights * 1.4 * (1.0 - smoothstep(-0.10, 0.03, geo));
+        // (the night exposure boost would blow them out: real ones stay points of colour)
+        c += vec3(1.0, 0.78, 0.5) * lights * lights * 1.4 * (1.0 - smoothstep(-0.10, 0.03, geo)) * inversesqrt(max(atm_q.z, 1.0));
     }
     // ground and air through the same tone curve, so bright desert under blue
     // haze rolls off together instead of clipping red and turning pink

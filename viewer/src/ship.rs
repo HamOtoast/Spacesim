@@ -117,24 +117,71 @@ varying highp vec2 uv;
 varying lowp vec4 color;
 varying highp vec3 vnormal;
 varying highp vec3 vpos;
+varying highp vec3 lpos;
 uniform vec3 sun_dir;
 uniform vec3 sun_light;
 uniform vec3 ambient;
 uniform vec3 fill_dir;
 uniform vec3 fill_color;
+float vhash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.545); }
+float vnoise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(vhash(i), vhash(i + vec2(1.0, 0.0)), f.x), mix(vhash(i + vec2(0.0, 1.0)), vhash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
 void main() {
     vec3 n = normalize(vnormal);
     vec3 v = normalize(-vpos);
     if (dot(n, v) < 0.0) n = -n; // two-sided (nozzle interior)
+    float metal = color.a;
+    vec3 tint = vec3(1.0);
+    // surface detail from the vessel-fixed position: (arc length, height) on the hull
+    float rr = length(lpos.xz);
+    float ang = atan(lpos.z, lpos.x);
+    vec2 sp = vec2(ang * rr, lpos.y);
+    float dist = length(vpos);
+    // detail fades once it is sub-pixel (no derivatives in GLSL ES 100)
+    float fine = 1.0 - smoothstep(25.0, 90.0, dist);
+    // lines are at least ~1.5 px wide (fainter when widened), or they break into dots
+    float lw = max(0.015, dist * 0.0018);
+    float la = 0.015 / lw;
+    if (metal > 0.7 && metal < 0.9 && rr > 1.9) {
+        // Service Module aluminium: six bay panels with seams, panels a touch
+        // different in sheen (each sheet rolled separately), faint lengthwise grain
+        float sec = (ang + 3.14159265) / 1.0471976;
+        float sd = abs(fract(sec) - 0.5);
+        float seam = 1.0 - (1.0 - smoothstep(0.0, lw, (0.5 - sd) * 1.0471976 * rr)) * 0.5 * la * fine;
+        float panel = vhash(vec2(floor(sec), 3.0));
+        tint *= seam * (0.94 + 0.1 * panel);
+        float grain = vnoise(vec2(sp.x * 40.0, sp.y * 1.5));
+        metal *= 0.85 + 0.25 * grain * fine;
+        n = normalize(n + vec3(0.0, (grain - 0.5) * 0.04, 0.0));
+    } else if (metal > 0.2 && metal < 0.35 && rr > 1.9) {
+        // radiator panels: white paint over coolant tubes, fine vertical ribs
+        float rib = abs(fract(sp.x / 0.16) - 0.5) * 0.16;
+        tint *= 1.0 - (1.0 - smoothstep(0.0, lw * 1.5, rib)) * 0.16 * la * fine;
+        float sec = (ang + 3.14159265) / 1.0471976;
+        tint *= 1.0 - (1.0 - smoothstep(0.0, lw, (0.5 - abs(fract(sec) - 0.5)) * 1.0471976 * rr)) * 0.5 * la * fine;
+        tint *= 0.96 + 0.06 * vnoise(sp * vec2(3.0, 0.7));
+    } else if (metal > 0.95) {
+        // Command Module: crinkled reflective tape, many tiny mirror facets
+        vec2 q = sp * 3.5;
+        vec2 g = vec2(vnoise(q) - vnoise(q + vec2(0.37, 0.0)), vnoise(q) - vnoise(q + vec2(0.0, 0.37)));
+        vec2 g2 = vec2(vnoise(q * 3.1 + 7.0) - 0.5, vnoise(q * 2.7 + 3.0) - 0.5);
+        vec3 t1 = normalize(vec3(-lpos.z, 0.0, lpos.x) + 1e-5);
+        n = normalize(n + (g.x * 0.6 + g2.x * 0.12) * fine * t1 + (g.y * 0.6 + g2.y * 0.12) * fine * normalize(cross(n, t1)));
+        // strips of tape run up the cone
+        float strip = abs(fract(sp.x / 0.3) - 0.5) * 0.3;
+        tint *= 1.0 - (1.0 - smoothstep(0.0, lw, strip)) * 0.25 * la * fine;
+    }
     vec3 d = max(dot(n, sun_dir), 0.0) * sun_light;
     vec3 h = normalize(sun_dir + v);
-    float metal = color.a;
     vec3 spec = (pow(max(dot(n, h), 0.0), 90.0) * 2.5 + pow(max(dot(n, h), 0.0), 12.0) * 0.25) * sun_light * metal;
     // planet-shine: a source covering much of the sky, so the light wraps round
     float w = clamp(dot(n, fill_dir) * 0.6 + 0.4, 0.0, 1.0);
     vec3 fill = fill_color * w * w * 1.3;
     // linear lighting of the sRGB base colour, re-encoded for display
-    vec3 base = pow(color.rgb, vec3(2.2));
+    vec3 base = pow(color.rgb * tint, vec3(2.2));
     vec3 c = base * (ambient + fill + d * 1.1) * (1.0 - 0.55 * metal) + spec;
     // polished metal and foil mirror their surroundings: sky (or space) above the
     // horizon, the lit planet below it; stronger at grazing angles (Fresnel)
@@ -417,7 +464,7 @@ impl ShipModel {
                 .pos
                 .iter()
                 .zip(&b.col)
-                .map(|(_, c)| Vertex { position: Vec3::ZERO, uv: Vec2::ZERO, color: *c, normal: Vec4::ZERO })
+                .map(|(p, c)| Vertex { position: Vec3::ZERO, uv: Vec2::new(p.x as f32, p.z as f32), color: *c, normal: Vec4::ZERO })
                 .collect(),
             indices: b.idx.clone(),
             texture: None,
@@ -468,7 +515,7 @@ impl ShipModel {
             for (i, vtx) in mesh.vertices.iter_mut().enumerate() {
                 vtx.position = to_vec3(origin + q.rotate(b.pos[i]));
                 let n = q.rotate(b.nrm[i]);
-                vtx.normal = vec4(n.x as f32, n.y as f32, n.z as f32, 0.0);
+                vtx.normal = vec4(n.x as f32, n.y as f32, n.z as f32, b.pos[i].y as f32);
             }
         };
         place(&self.local, &mut self.mesh);
@@ -527,6 +574,7 @@ varying highp vec2 uv;
 varying lowp vec4 color;
 varying highp vec3 vnormal;
 varying highp vec3 vpos;
+varying highp vec3 lpos;
 uniform mat4 Model;
 uniform mat4 Projection;
 void main() {
@@ -534,6 +582,8 @@ void main() {
     // logarithmic depth, shared with the terrain (globe.rs LOG_DEPTH_K)
     gl_Position.z = (log2(max(1e-6, 1.0 + gl_Position.w)) * 0.060206 - 1.0) * gl_Position.w;
     uv = texcoord;
+    // the vessel-fixed position (x, z in texcoord, y in normal.w) for surface detail
+    lpos = vec3(texcoord.x, normal.w, texcoord.y);
     color = color0 / 255.0;
     vnormal = normal.xyz;
     vpos = position;
