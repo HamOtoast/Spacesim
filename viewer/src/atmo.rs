@@ -898,7 +898,11 @@ float cloud_density(vec3 p, float fp) {
         float st = noise3(vec3(along / 90.0, across / 14.0, 0.37)).r;
         // (rolls only hint at streets: at full strength they drew rows of dashes from orbit)
         float org = mix(0.5, roll * 0.25 + st * 0.5 + 0.12, 1.0 - smoothstep(0.6, 3.0, fp));
-        cell = mix(cell, small * 0.95 + org * 0.35 - 0.15, fw);
+        // real fields are organised on every scale (cloud sizes follow a power law,
+        // N(D) ~ D^-2): mesoscale lifting decides where puffs merge into large
+        // clumps and where clear gaps open, the small cells only shape them.
+        // (small cells alone drew an even salt-and-pepper field of dots)
+        cell = mix(cell, small * 0.55 + org * 0.22 + med * 0.4 + cluster * 0.25 - 0.2, fw);
         // a sparse puff field's threshold sits in the noise's upper tail: a wide
         // stand-in spread puts far too much mass above it, and from orbit the
         // field turned into a grey near-overcast veil. Use the noise's real spread.
@@ -917,7 +921,8 @@ float cloud_density(vec3 p, float fp) {
     if (hr < 1.0 && cov > 0.02) {
         float sc = 1.0 - smoothstep(0.0, 0.35, ty);   // stratocumulus: flat lumpy deck
         // stratocumulus: closed cells ~15 km across, lumpy inside
-        float x = mix(cluster * 0.45 + cell * 0.8, med * 0.55 + cell * 0.35 + 0.3, sc);
+        // cumulus: clumps from the mesoscale (15-150 km), individual cells inside them
+        float x = mix(med * 0.45 + cluster * 0.35 + cell * 0.5 - 0.02, med * 0.55 + cell * 0.35 + 0.3, sc);
         // threshold rises with height: flat bases, rounded (cauliflower) domes
         float near = 1.0 - smoothstep(0.06, 0.4, fp);
         // (- 0.08 near: the deep erosion up close eats volume the far LOD keeps)
@@ -926,7 +931,7 @@ float cloud_density(vec3 p, float fp) {
         // resolved up close the body ramps in gently (a density gradient from rim
         // to core), so the detail noise below can carve whole cauliflower lobes
         // out of it instead of only nibbling a razor-thin rim
-        d = soft_ramp(x, thr, thr + mix(mix(0.16, 0.07, fw), 0.4, near), spread) * smoothstep(0.0, 0.05, hr);
+        d = soft_ramp(x, thr, thr + mix(mix(0.2, 0.13, fw), 0.3, near), spread) * smoothstep(0.0, 0.05, hr);
         far = fc;
     }
     // ---- cumulonimbus: wide towers to the tropopause, flat anvils spreading far
@@ -974,8 +979,12 @@ float cloud_density(vec3 p, float fp) {
         df = mix(df, 1.0 - df, clamp(hr * 4.0, 0.0, 1.0));
         // deep erosion: rounded lobes (Worley spheres) bitten out of the gradient,
         // then a narrow ramp so each lobe has a crisp, solid-looking surface
-        float er = clamp(remap(d, df * 0.85, 1.0, 0.0, 1.0), 0.0, 1.0);
-        er = smoothstep(0.0, 0.22, er);
+        // (erosion bites the rims only: a cloud's interior stays solid instead of
+        // crumbling into a field of separate crumbs)
+        float er = clamp(remap(d, df * 0.65, 1.0, 0.0, 1.0), 0.0, 1.0);
+        // (a soft rim: real cumulus edges are fuzzy wisps, and a razor-thin ramp
+        // aliased into stair-steps at reduced cloud resolution)
+        er = smoothstep(0.0, 0.38, er);
         // resolved up close, a cumulus is far denser than its area average:
         // sharp edges and bright, solid-looking domes instead of soft smoke
         d = mix(er * 2.2, d * 0.82, fd);
