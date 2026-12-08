@@ -571,7 +571,7 @@ void main() {
         float day = smoothstep(-0.15, 0.35, geo) * sun_dir.w;
         // skylight: ~15-20 % of the light on a sunlit surface (shadows ~0.45x in a photo);
         // under a cloud, the cloud's own bright underside lights the ground grey-white
-        vec3 sky = atm_ray.rgb / max(atm_ray.b, 1e-6) * 0.2 * day + vec3(0.12, 0.13, 0.15) * (1.0 - cs) * day + 0.002;
+        vec3 sky = atm_ray.rgb / max(atm_ray.b, 1e-6) * 0.2 * day + vec3(0.24, 0.25, 0.28) * (1.0 - cs) * day + 0.002;
         c = albedo * (sunc * lambert + sky * (0.6 + 0.4 * max(dot(n, up), 0.0))) + sunc * glint;
         render_ray(ro, rd, dk, ign(gl_FragCoord.xy), L, T);
     } else {
