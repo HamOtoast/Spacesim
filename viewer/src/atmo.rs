@@ -1071,7 +1071,9 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
             float a = 1.0, b = 1.0, g = 1.0;
             for (int k = 0; k < 4; k++) {
                 ms += a * exp(-od * b) * (phase_hg(nu, 0.72 * g) * 0.7 + phase_hg(nu, -0.25 * g) * 0.3);
-                a *= 0.5; b *= 0.4; g *= 0.5;
+                // (b falls by 0.5 per octave, not 0.4: light leaking through a thick
+                // cumulus kept its base nearly as bright as its top seen from below)
+                a *= 0.5; b *= 0.5; g *= 0.5;
             }
             float powder = 1.0 - 0.8 * exp(-ext * 0.8 * CL_S);
             float hn = clamp((length(p) - atm_a.x - CL_BOT) / (6.0 * CL_S), 0.0, 1.0);
