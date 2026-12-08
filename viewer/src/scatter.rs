@@ -258,7 +258,7 @@ void main() {
     if (up.w > 0.5) {
         // cast shadow: slide the vertex along the sunbeam down to its ground
         float su = max(dot(sun.xyz, up.xyz), 0.06);
-        wp = wp - sun.xyz * (normal.w / su) + up.xyz * 0.02;
+        wp = wp - sun.xyz * (normal.w / su) + up.xyz * 0.12;
     }
     gl_Position = Projection * vec4(wp, 1.0);
     gl_Position.z = (log2(max(1e-6, 1.0 + gl_Position.w)) * 0.060206 - 1.0) * gl_Position.w;
