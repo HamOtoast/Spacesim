@@ -90,6 +90,16 @@ impl SasMode {
     }
 }
 
+/// The frame as a photo: the framebuffer's alpha (left over from blending passes
+/// such as the scatter shadows) is not part of the picture, and viewers showed it as white.
+fn opaque_screen() -> Image {
+    let mut img = get_screen_data();
+    for px in img.bytes.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    img
+}
+
 fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -854,10 +864,10 @@ async fn main() {
             // VIEWER_SHOT_SEQ=n also saves the n frames before the last (out_1.png ...) to look for flicker
             let seq = env_f64("VIEWER_SHOT_SEQ").unwrap_or(0.0) as u32;
             if seq > 0 && !waiting && frame + seq >= shot_frames && frame < shot_frames {
-                get_screen_data().export_png(&path.replace(".png", &format!("_{}.png", shot_frames - frame)));
+                opaque_screen().export_png(&path.replace(".png", &format!("_{}.png", shot_frames - frame)));
             }
             if frame >= shot_frames && !waiting {
-                get_screen_data().export_png(path);
+                opaque_screen().export_png(path);
                 break;
             }
             if waiting {
