@@ -548,13 +548,14 @@ void main() {
     // stretched patch with calm slicks shining brightest, not a smooth disc
     float glint = 0.0;
     if (water > 0.0) {
-        float rn = tri(v_bf, tw, 70000.0) * 0.55 + tri(v_bf, tw, 260000.0) * 0.45;
-        float rf = tri(v_bf, tw, 9000.0);
-        float m = mix(0.06, 0.17, clamp((rn - 0.5) * 1.6 + 0.5 + (rf - 0.5) * 0.15, 0.0, 1.0));
+        // (only broad wind regions: finer roughness noise drew a cloud-like
+        // fractal texture inside the glint, which reads as fake)
+        float rn = tri(v_bf, tw, 260000.0) * 0.7 + tri(v_bf, tw, 900000.0) * 0.3;
+        float m = mix(0.09, 0.16, clamp((rn - 0.5) * 1.4 + 0.5, 0.0, 1.0));
         float c2 = max(nh * nh, 1e-4);
         float beck = exp(-(1.0 - c2) / (c2 * m * m)) / (3.14159 * m * m * c2 * c2);
         float fr = 0.02 + 0.98 * pow(1.0 - max(dot(v, hv), 0.0), 5.0);
-        glint = water * beck * fr / (4.0 * max(dot(up, v), 0.08)) * 4.0 * max(geo, 0.0);
+        glint = water * beck * fr / (4.0 * max(dot(up, v), 0.08)) * 2.6 * max(geo, 0.0);
     }
     vec3 c;
     vec3 L = vec3(0.0), T = vec3(1.0);
