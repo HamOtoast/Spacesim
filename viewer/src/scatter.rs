@@ -360,6 +360,12 @@ impl Scatter {
                 for j in -n..=n {
                     let (gi, gj) = (cu + i, cv + j);
                     let mut rng = Rng(hash(gi, gj, li as i64, ax as u32 * 2 + (sign > 0.0) as u32) | 1);
+                    // (a weak seed's first outputs are small: along a grid row whose hash
+                    // had little entropy every cell passed the chance test, drawing a
+                    // straight dashed line of rocks and shadows across the ground)
+                    for _ in 0..4 {
+                        rng.f();
+                    }
                     if rng.f() > layer.chance {
                         continue;
                     }

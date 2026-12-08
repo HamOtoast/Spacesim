@@ -260,7 +260,7 @@ fn build_mesh(key: Key, terrain: Option<&Terrain>, radius: f64) -> MeshData {
         }
     }
     // skirts: edge vertices pushed down
-    let skirt = spacing * 1.5 + 30.0;
+    let skirt = spacing * 3.0 + 60.0;
     let edges: [Vec<(usize, usize)>; 4] = [
         (0..GRID).map(|i| (i, 0)).collect(),
         (0..GRID).map(|i| (i, N)).collect(),
