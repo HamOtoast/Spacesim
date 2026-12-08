@@ -486,7 +486,9 @@ fn weather_map(land: Option<&space_physics::terrain::Terrain>) -> Vec<u8> {
                             }
                             let al = lat.abs().to_degrees();
                             let g = |m: f64, w: f64| (-((al - m) / w).powi(2)).exp();
-                            let itcz = (-((lat.to_degrees() - 5.0) / 9.0).powi(2)).exp();
+                            // (the sim starts on 1 January: the ITCZ sits just south of the equator then,
+                            // further south over the summer continents)
+                            let itcz = (-((lat.to_degrees() + 3.0) / 10.0).powi(2)).exp();
                             let subtrop = g(24.0, 8.0);
                             let midlat = g(52.0, 12.0);
                             let polar = ((al - 60.0) / 15.0).clamp(0.0, 1.0);
