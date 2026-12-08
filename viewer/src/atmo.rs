@@ -1097,7 +1097,20 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
             vec3 S = sunc * ms * powder * 4.2 + amb;
             float tr = exp(-ext * dt);
             float w = T * (1.0 - tr);
-            L += S * alb * w;
+            // aerial perspective between where the ray entered the cloud layer and this
+            // sample: near the horizon that is up to 200 km of air, which turns a distant
+            // cumulus base pale blue-grey (without it they drew dark smears at the horizon)
+            vec3 lc = S * alb;
+            if (CL_KIND < 0.5) {
+                float hh = max(length(p) - atm_a.x, 0.0);
+                vec3 hr_ = atm_ray.rgb * exp(-hh / atm_a.z);
+                vec3 hm_ = atm_mie.rgb * exp(-hh / atm_a.w);
+                vec3 hext = hr_ + atm_mext.rgb * exp(-hh / atm_a.w);
+                vec3 lsat = sunc * (hr_ * phase_r(nu) + hm_ * (phase_hg(nu, atm_ray.w) + 0.08) + (hr_ + hm_) * 0.015) / max(hext, vec3(1e-6));
+                vec3 th = exp(-hext * max(t - c0, 0.0));
+                lc = lc * th + lsat * (1.0 - th);
+            }
+            L += lc * w;
             wsum += w;
             tsum += t * w;
             T *= tr;
