@@ -936,7 +936,8 @@ float cloud_density(vec3 p, float fp) {
         float dome = soft_ramp(core, 1.12 - 0.1 * cbw, 1.2, spread * 0.3) * smoothstep(1.06, 0.98, hn2) * step(0.95, hn2);
         // anvil: a sheet in the top ~15 % of the column, much wider than the tower
         float an = smoothstep(0.8, 0.87, hn2) * (1.0 - smoothstep(0.95, 1.0, hn2));
-        float anvil = soft_ramp(core * 0.55 + cluster * 0.55 + cell * 0.2, 0.98 - 0.42 * cbw, 1.3 - 0.42 * cbw, spread * 0.3) * an * 0.55;
+        // (thinner and less extensive than before: merged anvils hid the towers under a flat white sheet)
+        float anvil = soft_ramp(core * 0.55 + cluster * 0.55 + cell * 0.2, 1.1 - 0.42 * cbw, 1.4 - 0.42 * cbw, spread * 0.3) * an * 0.32;
         d = max(d, max(max(tower, dome) * cbw, anvil * cbw));
     }
     // ---- frontal layer (altostratus / nimbostratus): streaky sheets 2.5–7 km with
