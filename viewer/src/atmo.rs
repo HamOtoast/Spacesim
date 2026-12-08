@@ -1005,7 +1005,11 @@ float cloud_density(vec3 p, float fp) {
 }
 
 float light_od(vec3 p, float fp) {
-    cl_thin = 0.0;
+    // where the view sees a far field as its area average (a thin veil standing in
+    // for puffs and the gaps between them), the light must see the same average:
+    // lit through full-density puffs the veil came out as a dark grey band at the
+    // distance where the switch happens
+    cl_thin = fp > 1.2 ? 1.0 : 0.0;
     float od = 0.0;
     // starts fine and keeps the view's detail level for the first steps, so the
     // billows on a cloud's top shadow each other (cauliflower relief) instead of
