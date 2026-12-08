@@ -610,7 +610,7 @@ async fn main() {
     app.menu = menu::Menu::new(app.target_idx);
     let mut globes = globe::Globes::new(dir.as_deref());
     let earth_terrain = app.universe.systems[0].body(earth).terrain.clone();
-    let mut atmos = atmo::Atmospheres::new(earth_terrain.as_deref());
+    let mut atmos = atmo::Atmospheres::new(earth_terrain.as_deref(), dir.as_deref());
     // which Earth dataset tools/earthdata built (a pyramid without a marker is a --full one)
     let earth_quality = dir.as_ref().filter(|d| d.join("earth/pyramid.txt").exists()).map(|d| {
         std::fs::read_to_string(d.join("earth/quality.txt")).map_or("full".to_string(), |s| s.trim().to_string())

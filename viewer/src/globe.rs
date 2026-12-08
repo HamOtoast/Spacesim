@@ -520,8 +520,10 @@ void main() {
     // bright desert in the mosaic reads ochre and ~1.8x too bright next to photos:
     // compress high albedo and its saturation
     float bright = smoothstep(0.28, 0.6, lum);
-    albedo = mix(albedo, vec3(lum) * vec3(1.06, 1.0, 0.9), (0.2 + 0.25 * pink + 0.3 * bright) * land);
-    albedo *= 1.0 - 0.36 * bright * land;
+    // (towards a warm grey a little short of blue: the haze in front adds the blue,
+    // and red land plus blue haze otherwise reads magenta)
+    albedo = mix(albedo, vec3(lum) * vec3(1.04, 1.0, 0.86), (0.2 + 0.3 * pink + 0.3 * bright) * land);
+    albedo *= 1.0 - (0.36 * bright + 0.15 * smoothstep(0.16, 0.4, lum)) * land;
     float water = 0.0;
     if (flags.y > 0.5) {
         // open sea: deep water drawn here (the imagery only has the shallows)

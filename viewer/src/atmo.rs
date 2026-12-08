@@ -37,6 +37,10 @@ pub struct AtmoParams {
     pub mie_g: f32,
     pub ozone: [f32; 3],
     pub clouds: bool,
+    /// cloud layer: base and top above the ground [km], scale (1 = Earth's cloud
+    /// sizes; larger = everything wider and thicker), kind (0 Earth weather,
+    /// 1 gas-giant belts and zones, 2 Venus's sulphuric-acid deck)
+    pub cloud: [f32; 4],
     pub exposure: f32,
 }
 
@@ -56,6 +60,7 @@ impl AtmoParams {
             mie_g,
             ozone: [0.0; 3],
             clouds: false,
+            cloud: [1.2, 11.0, 1.0, 0.0],
             // camera exposure for the filmic curve in `tonemap` (Earth's is set below)
             exposure: 0.6,
         };
@@ -70,14 +75,32 @@ impl AtmoParams {
                 exposure: 0.25,
                 ..p(8.0, 1.2, 100.0, [6.9e-3, 13.558e-3, 26.5e-3], [22.0e-3; 3], [24.5e-3; 3], 0.8)
             },
+            // Venus: an unbroken deck of sulphuric-acid droplets 48-70 km up, under
+            // a thin haze; pale cream and nearly featureless in visible light
+            "Venus" => AtmoParams {
+                clouds: true,
+                cloud: [47.0, 70.0, 22.0, 2.0],
+                exposure: 0.22,
+                ..p(15.9, 15.9, 250.0, [20e-3, 40e-3, 85e-3], [260e-3, 230e-3, 150e-3], [270e-3, 250e-3, 200e-3], 0.7)
+            },
+            // gas giants: ammonia-ice zones riding high, warmer belts deeper down,
+            // storms and eddies sheared along the bands (cloud tops near the 1-bar level)
+            "Jupiter" => AtmoParams {
+                clouds: true,
+                cloud: [-25.0, 40.0, 18.0, 1.0],
+                exposure: 0.17,
+                ..p(27.0, 27.0, 320.0, [2.5e-3, 5.0e-3, 10e-3], [2.0e-3, 1.9e-3, 1.6e-3], [2.2e-3, 2.1e-3, 2.0e-3], 0.7)
+            },
+            "Saturn" => AtmoParams {
+                clouds: true,
+                cloud: [-40.0, 60.0, 26.0, 1.0],
+                exposure: 0.2,
+                ..p(59.5, 59.5, 700.0, [1.2e-3, 2.2e-3, 4.0e-3], [1.4e-3, 1.3e-3, 1.0e-3], [1.5e-3, 1.4e-3, 1.3e-3], 0.7)
+            },
             // suspended dust: butterscotch sky
             "Mars" => p(11.1, 11.1, 120.0, [0.25e-3, 0.6e-3, 1.4e-3], [36e-3, 26e-3, 17e-3], [40e-3, 34e-3, 30e-3], 0.76),
-            // thick CO₂ and the sulphuric-acid haze
-            "Venus" => p(15.9, 15.9, 250.0, [20e-3, 40e-3, 85e-3], [260e-3, 230e-3, 150e-3], [270e-3, 250e-3, 200e-3], 0.7),
             // tholin haze
             "Titan" => p(40.0, 40.0, 600.0, [1e-3, 2e-3, 5e-3], [20e-3, 12e-3, 4e-3], [26e-3, 21e-3, 17e-3], 0.6),
-            "Jupiter" => p(27.0, 27.0, 320.0, [2.5e-3, 5.0e-3, 10e-3], [2.0e-3, 1.9e-3, 1.6e-3], [2.2e-3, 2.1e-3, 2.0e-3], 0.7),
-            "Saturn" => p(59.5, 59.5, 700.0, [1.2e-3, 2.2e-3, 4.0e-3], [1.4e-3, 1.3e-3, 1.0e-3], [1.5e-3, 1.4e-3, 1.3e-3], 0.7),
             "Uranus" => p(27.7, 27.7, 330.0, [1.5e-3, 5.0e-3, 8.0e-3], [0.5e-3; 3], [0.6e-3; 3], 0.7),
             "Neptune" => p(19.7, 19.7, 240.0, [1.5e-3, 4.5e-3, 11e-3], [0.5e-3; 3], [0.6e-3; 3], 0.7),
             _ => {
@@ -378,6 +401,7 @@ pub struct AtmoU {
     pub sun: [f32; 4],  // direction to the sun, w: sun visibility
     pub body: Mat4,     // world → body-fixed
     pub cl: [f32; 4],   // x: time [s], y: radians per pixel, z: sun angular radius, w: cloud buffer width
+    pub cld: [f32; 4],  // cloud layer: base, top [km above ground], scale, kind (AtmoParams::cloud)
     pub mode: [f32; 4], // x: 1 = leave rays that hit the ground to the globe, y: cloud buffer height (0 = march here), zw: buffer / screen size
 }
 
@@ -393,6 +417,7 @@ pub fn uniform_descs() -> Vec<UniformDesc> {
         f4("atm_sun"),
         UniformDesc::new("atm_body", UniformType::Mat4),
         f4("atm_cl"),
+        f4("atm_cld"),
         f4("atm_mode"),
     ]
 }
@@ -422,14 +447,19 @@ uniform vec4 atm_cam;
 uniform vec4 atm_sun;
 uniform mat4 atm_body;
 uniform vec4 atm_cl;
+uniform vec4 atm_cld;
 uniform vec4 atm_mode;
 
 const float PI = 3.14159265;
 const float E_SUN = 20.0;
-const float CL_BOT = 1.2;
-const float CL_TOP = 11.0;
+// cloud layer of this body (Earth: 1.2-11 km, scale 1; gas giants and Venus are
+// Earth's clouds scaled up: every length x CL_S, extinction / CL_S)
+#define CL_BOT atm_cld.x
+#define CL_TOP atm_cld.y
+#define CL_S atm_cld.z
+#define CL_KIND atm_cld.w
 const float CI_ALT = 11.5;
-const float SIGMA = 7.0;
+#define SIGMA (7.0 / atm_cld.z)
 const int CL_STEPS = 96;      // from above the clouds
 const int CL_STEPS_MAX = 160;  // from under or inside them (long grazing paths)
 
@@ -536,8 +566,85 @@ float soft_ramp(float x, float e0, float e1, float spread) {
 // 1 for view rays; 0 for sun rays, which reach a cloud's lit surface and see its
 // full density even where the view ray sees only an area average
 float cl_thin = 1.0;
+// colour (linear albedo) of the cloud at the last cloud_density() sample
+vec3 cl_alb = vec3(1.0);
+
+// Gas giants (kind 1) and Venus (kind 2): a deck whose colour comes from the
+// body's map. Bright zones are high, thick ammonia cloud; dark belts lie deeper;
+// eddies and storms are sheared into streaks along the bands. Lengths below are
+// in Earth-scaled km (actual / CL_S), so the noise sizes match Earth's clouds.
+float deck_density(vec3 p, float fp) {
+    float h = length(p) - atm_a.x;
+    if (h < CL_BOT || h > CL_TOP) return 0.0;
+    vec3 bf = (atm_body * vec4(p, 0.0)).xyz;
+    vec3 n = normalize(bf);
+    float lat = asin(clamp(n.z, -1.0, 1.0));
+    float lon = atan(n.y, n.x);
+    float re = atm_a.x / CL_S;
+    float fe = fp / CL_S;
+    float hz = (h - CL_BOT) / CL_S;
+    bool venus = CL_KIND > 1.5;
+    // noise in (longitude, latitude, height) coordinates; a whole number of
+    // tiles around the planet so the date line has no seam. Zonal stretch:
+    // eddies are drawn out along the bands by the shear
+    float stretch = venus ? 2.0 : 4.0;
+    float k1 = floor(2.0 * PI * re / (160.0 * stretch));
+    vec3 q1 = vec3(lon / (2.0 * PI) * k1, lat * re / 160.0, hz / 40.0);
+    vec4 nb = noise3(q1 + vec3(0.0, 0.0, atm_cl.x * 2e-6));
+    // turbulence warps the map lookup: wavy band edges, festoons, eddies
+    vec2 uv = vec2(fract(lon / (2.0 * PI)), 0.5 - lat / PI);
+    vec2 warp = (nb.gb - 0.5) * vec2(0.006, 0.003) * (venus ? 2.0 : 1.0);
+    vec3 col = texture2D(weather, uv + warp).rgb;
+    float lum = dot(col, vec3(0.3, 0.55, 0.15));
+    float hr = (h - CL_BOT) / (CL_TOP - CL_BOT);
+    // billowy cells on the tops (~25 Earth-km), faded once sub-pixel
+    float fc = smoothstep(0.5, 3.0, fe);
+    float cell = 0.5;
+    if (fc < 1.0) {
+        float k2 = floor(2.0 * PI * re / (36.0 * stretch * 0.5));
+        vec4 n2 = noise3(vec3(lon / (2.0 * PI) * k2, lat * re / 36.0, hz / 10.0) + vec3(0.37, 0.0, atm_cl.x * 5e-6));
+        cell = mix(n2.r * 0.7 + n2.g * 0.3, 0.5, fc);
+    }
+    // fine curls (~5 Earth-km)
+    float fine = 0.5;
+    float ff = smoothstep(0.1, 0.8, fe);
+    if (ff < 1.0) {
+        float k3 = floor(2.0 * PI * re / 12.0);
+        fine = mix(noise3(vec3(lon / (2.0 * PI) * k3, lat * re / 6.0, hz / 3.0) + vec3(0.71)).g, 0.5, ff);
+    }
+    float top;
+    if (venus) {
+        // a nearly level deck: gentle undulation, little contrast
+        top = 0.8 + 0.12 * (nb.r - 0.5) + 0.06 * (cell - 0.5) + 0.03 * (fine - 0.5);
+    } else {
+        // zones ride high, belts sit deep; convective storms bubble up in the zones
+        top = 0.35 + 0.45 * smoothstep(0.3, 0.75, lum) + 0.18 * (nb.r - 0.5) + 0.2 * (cell - 0.5) + 0.08 * (fine - 0.5);
+    }
+    float soft = venus ? 0.25 : 0.06;
+    float d = 1.0 - smoothstep(top - soft, top, hr);
+    if (d <= 0.0) return 0.0;
+    // colour: the map, with the eddy texture as small brightness variations
+    vec3 c = pow(max(col, vec3(0.0)), vec3(2.2));
+    // the maps are processed composites with flattened contrast; photos from
+    // close by (Juno, Cassini) show deeper belt colour
+    float cl0 = dot(c, vec3(0.3, 0.55, 0.15));
+    c = max(mix(vec3(cl0), c, 1.35), vec3(0.0));
+    c *= mix(0.75, 1.05, smoothstep(0.25, 0.7, lum));
+    float tex = 1.0 + 0.35 * (cell - 0.5) + 0.15 * (fine - 0.5);
+    if (venus) {
+        // in visible light Venus is a pale, almost uniform cream: the map's
+        // contrast is mostly ultraviolet markings, so keep only a trace of it
+        float l = dot(c, vec3(0.3, 0.55, 0.15));
+        c = mix(vec3(0.8, 0.74, 0.56), c / max(l, 1e-3) * 0.7, 0.15);
+        tex = 1.0 + 0.08 * (cell - 0.5);
+    }
+    cl_alb = c * tex;
+    return venus ? d * 0.5 : d;
+}
 
 float cloud_density(vec3 p, float fp) {
+    if (CL_KIND > 0.5) return deck_density(p, fp);
+    cl_alb = vec3(1.0);
     float h = length(p) - atm_a.x;
     if (h < CL_BOT || h > CL_TOP) return 0.0;
     vec3 bf = wind_pos(p);
@@ -666,7 +773,7 @@ float cloud_density(vec3 p, float fp) {
 float light_od(vec3 p, float fp) {
     cl_thin = 0.0;
     float od = 0.0;
-    float stp = 0.18;
+    float stp = 0.18 * CL_S;
     vec3 q = p;
     for (int j = 0; j < 6; j++) {
         q += atm_sun.xyz * stp;
@@ -683,21 +790,23 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
     float T = 1.0;
     float wsum = 0.0, tsum = 0.0;
     float nu = dot(rd, atm_sun.xyz);
-    float len = min(c1 - c0, 220.0);
+    float len = min(c1 - c0, 220.0 * CL_S);
     // steps grow in proportion to distance (a constant size on screen): tens of
     // metres in the cloud just overhead, kilometres near the horizon or from orbit
-    float c0s = max(c0, 0.4);
+    float c0s = max(c0, 0.4 * CL_S);
     bool above = length(ro) > atm_a.x + CL_TOP;
     float nsteps = above ? float(CL_STEPS) : float(CL_STEPS_MAX);
     float gr = pow((c0s + len) / c0s, 1.0 / nsteps) - 1.0;
-    float t = c0 + max(c0s * gr, 0.02) * jitter;
-    vec3 sky = vec3(0.32, 0.5, 0.95);
+    float t = c0 + max(c0s * gr, 0.02 * CL_S) * jitter;
+    // sky light: Earth's blue sky; above a gas giant's or Venus's deck the light
+    // comes mostly from the deck itself
+    vec3 sky = CL_KIND > 0.5 ? vec3(0.5, 0.48, 0.44) : vec3(0.32, 0.5, 0.95);
     for (int i = 0; i < CL_STEPS_MAX; i++) {
         if (float(i) >= nsteps) break;
         // (t - c0 + c0s): the series gr was sized for, also when the march starts at
         // the camera (inside the cloud shell, c0 = 0); t alone would run out of steps
         // short of clouds below a plane or a high-flying craft
-        float dt = max((t - c0 + c0s) * gr, 0.02);
+        float dt = max((t - c0 + c0s) * gr, 0.02 * CL_S);
         if (T < 0.02 || t > c0 + len) break;
         vec3 p = ro + rd * t;
         // a pixel's footprint stretches along the ray where it grazes the layer
@@ -707,6 +816,7 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
         float fp = t * atm_cl.y / sqrt(clamp(graze, 0.03, 1.0));
         float d = cloud_density(p, fp);
         if (d > 0.0) {
+            vec3 alb = cl_alb;
             float ext = d * SIGMA;
             float od = light_od(p, fp);
             vec3 sunc = sun_trans(p) * E_SUN;
@@ -717,8 +827,8 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
                 ms += a * exp(-od * b) * (phase_hg(nu, 0.72 * g) * 0.7 + phase_hg(nu, -0.25 * g) * 0.3);
                 a *= 0.6; b *= 0.35; g *= 0.5;
             }
-            float powder = 1.0 - 0.8 * exp(-ext * 0.8);
-            float hn = clamp((length(p) - atm_a.x - CL_BOT) / 6.0, 0.0, 1.0);
+            float powder = 1.0 - 0.8 * exp(-ext * 0.8 * CL_S);
+            float hn = clamp((length(p) - atm_a.x - CL_BOT) / (6.0 * CL_S), 0.0, 1.0);
             float day = smoothstep(-0.12, 0.3, dot(normalize(p), atm_sun.xyz)) * atm_sun.w;
             // sky light from above, less of it deep inside and under the cloud
             vec3 amb = (sky * (0.3 + 0.7 * hn) + vec3(0.2) * (1.0 - hn) * 0.3) * day * E_SUN * 0.04 * exp(-od * 0.08)
@@ -727,7 +837,7 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
             vec3 S = (sunc * ms * powder * 2.4 + amb) * 1.3;
             float tr = exp(-ext * dt);
             float w = T * (1.0 - tr);
-            L += S * w;
+            L += S * alb * w;
             wsum += w;
             tsum += t * w;
             T *= tr;
@@ -780,7 +890,7 @@ vec4 cloud_layer(vec3 ro, vec3 rd, float tb, float jitter, out float tc) {
     // cirrus: behind the cumulus from below, in front of it from above
     vec2 ci = sphere_hit(ro, rd, atm_a.x + CI_ALT);
     float tci = rc < atm_a.x + CI_ALT ? ci.y : ci.x;
-    if (tci > 0.0 && tci < tb) {
+    if (CL_KIND < 0.5 && tci > 0.0 && tci < tb) {
         vec4 c = cirrus(ro, rd, tci);
         if (rc < atm_a.x + CI_ALT) cl = vec4(cl.rgb + cl.a * c.rgb, cl.a * (1.0 - c.a));
         else cl = vec4(c.rgb + (1.0 - c.a) * cl.rgb, cl.a * (1.0 - c.a));
@@ -830,7 +940,7 @@ void render_ray(vec3 ro, vec3 rd, float tmax, float jitter, out vec3 L, out vec3
             // accumulated by the cloud pass; only if the shell starts before what we hit
             vec2 cs = cloud_span(ro, rd, tb);
             vec2 ci = sphere_hit(ro, rd, atm_a.x + CI_ALT);
-            float first = min(cs.y > cs.x ? cs.x : 1e9, ci.y > 0.0 ? max(ci.x, 0.0) : 1e9);
+            float first = min(cs.y > cs.x ? cs.x : 1e9, ci.y > 0.0 && CL_KIND < 0.5 ? max(ci.x, 0.0) : 1e9);
             if (first < tb) {
                 cl = cloud_buffer(tmax < 1e8);
                 tc = first;
@@ -863,6 +973,7 @@ vec3 tonemap(vec3 L) {
 // fraction of sunlight that gets through the clouds to the point p on the ground;
 // `fp`: pixel size there [km], the same LOD as the clouds themselves
 float cloud_shadow(vec3 p, float fp) {
+    if (CL_KIND > 0.5) return 1.0;
     vec3 l = atm_sun.xyz;
     float mu = max(dot(normalize(p), l), 0.08);
     float hp = length(p) - atm_a.x;
@@ -1131,6 +1242,9 @@ pub struct Atmospheres {
     weather: TextureId,
     cnoise: TextureId,
     luts: HashMap<usize, (AtmoParams, TextureId)>,
+    /// colour maps of bodies whose clouds take their colour from one
+    albedo: HashMap<String, TextureId>,
+    asset_dir: Option<std::path::PathBuf>,
     cloud_pipeline: Pipeline,
     resolve_pipeline: Pipeline,
     targets: Option<CloudTargets>,
@@ -1148,7 +1262,7 @@ pub fn fs_header() -> String {
 
 impl Atmospheres {
     /// `land`: Earth's terrain, to keep marine cloud decks over the sea.
-    pub fn new(land: Option<&space_physics::terrain::Terrain>) -> Self {
+    pub fn new(land: Option<&space_physics::terrain::Terrain>, asset_dir: Option<&std::path::Path>) -> Self {
         let ctx = unsafe { get_internal_gl() }.quad_context;
         let mut uniforms = vec![UniformDesc::new("rect", UniformType::Float4)];
         uniforms.extend(uniform_descs());
@@ -1231,7 +1345,42 @@ impl Atmospheres {
         let black = tex(ctx, &[0, 0, 0, 255], 1, 1, TextureWrap::Clamp);
         let res = std::env::var("VIEWER_CLOUD_RES").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.5).clamp(0.25, 1.0);
         let k = (1.0 / res).round().clamp(1.0, 4.0) as u32;
-        Self { pipeline, vb, ib, weather, cnoise, luts: HashMap::new(), cloud_pipeline, resolve_pipeline, targets: None, current: 0, history: None, frame: 0, black, k }
+        Self { pipeline, vb, ib, weather, cnoise, luts: HashMap::new(), albedo: HashMap::new(), asset_dir: asset_dir.map(|p| p.to_path_buf()), cloud_pipeline, resolve_pipeline, targets: None, current: 0, history: None, frame: 0, black, k }
+    }
+
+    /// `<name>_color.jpg` of body `b` as an equirectangular texture (u = 0 at
+    /// longitude 0, like the globe's), or a flat texture of its colour.
+    fn albedo_map(&mut self, b: &CelestialBody) -> TextureId {
+        let name = b.name.to_lowercase();
+        if let Some(&t) = self.albedo.get(&name) {
+            return t;
+        }
+        let ctx = unsafe { get_internal_gl() }.quad_context;
+        let img = self.asset_dir.as_ref().and_then(|d| image::open(d.join(format!("{name}_color.jpg"))).ok()).map(|i| {
+            let i = if i.width() > 4096 { i.resize(4096, 2048, image::imageops::FilterType::Triangle) } else { i };
+            i.to_rgba8()
+        });
+        let params = TextureParams {
+            format: TextureFormat::RGBA8,
+            wrap: TextureWrap::Repeat,
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            ..Default::default()
+        };
+        let t = match img {
+            Some(i) => {
+                let t = ctx.new_texture_from_data_and_format(i.as_raw(), TextureParams { width: i.width(), height: i.height(), ..params });
+                ctx.texture_set_wrap(t, TextureWrap::Repeat, TextureWrap::Clamp);
+                ctx.texture_generate_mipmaps(t);
+                t
+            }
+            None => {
+                let c = b.color.map(|v| (v * 255.0) as u8);
+                ctx.new_texture_from_data_and_format(&[c[0], c[1], c[2], 255], TextureParams { width: 1, height: 1, ..params })
+            }
+        };
+        self.albedo.insert(name, t);
+        t
     }
 
     /// This frame's atmosphere of body `id`. `cam_rel` = camera − body centre [m],
@@ -1280,9 +1429,12 @@ impl Atmospheres {
             sun: [sun.x as f32, sun.y as f32, sun.z as f32, sun_visible],
             body,
             cl: [(time.rem_euclid(864_000.0)) as f32, 2.0 * (view.fovy * 0.5).tan() / window::screen_size().1, sun_ang_radius as f32, 0.0],
+            cld: p.cloud,
             mode: [0.0; 4],
         };
-        Some(AtmoFrame { u, images: [lut, self.weather, self.cnoise, self.black], params: p })
+        // gas giants and Venus: the cloud layer's colours come from the body's map
+        let weather = if p.cloud[3] > 0.5 { self.albedo_map(b) } else { self.weather };
+        Some(AtmoFrame { u, images: [lut, weather, self.cnoise, self.black], params: p })
     }
 
     /// Render this frame's clouds of the body the camera is at, temporally upscaled:
@@ -1440,6 +1592,7 @@ impl AtmoU {
             sun: [0.0; 4],
             body: Mat4::IDENTITY,
             cl: [0.0; 4],
+            cld: [1.2, 11.0, 1.0, 0.0],
             mode: [0.0; 4],
         }
     }
