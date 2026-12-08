@@ -692,6 +692,7 @@ async fn main() {
         Renderer::clear_depth();
         globes.release_except(info.globe);
         // (globe body, its centre relative to the camera, its orientation) for the ground scatter
+        let mut cloud_sun = 1.0f32;
         let mut ground_ctx = None;
         if let Some(gid) = info.globe {
             let sys = &app.universe.systems[0];
@@ -714,6 +715,9 @@ async fn main() {
             let mut af = if app.map_mode { None } else { atmos.frame(gid, b, -rel, rot, sun, vis, sun_ang, t.as_f64(), &view) };
             if let Some(f) = af.as_mut() {
                 atmos.clouds(gid, f, &view);
+                // the clouds' shadow where the camera is, for the ship and the ground scatter
+                // (the ground itself is shadowed per pixel by the globe shader)
+                cloud_sun = atmos.probe_shadow(f);
             }
             if let Some(f) = &af {
                 // sky first (rays that hit the ground are the globe's), then the ground through the air
@@ -750,7 +754,7 @@ async fn main() {
                 }
                 None => ([1.0; 3], [0.0; 3]),
             };
-            let sun_light = vec3(sun_col[0], sun_col[1], sun_col[2]) * lit;
+            let sun_light = vec3(sun_col[0], sun_col[1], sun_col[2]) * lit * cloud_sun;
             // (in the planet's shadow only starlight and airglow are left: the hull is
             // a dark silhouette in a night photo, not lit grey)
             let ambient = vec3(0.035, 0.037, 0.045) * (0.12 + 0.88 * lit) + vec3(sky_col[0], sky_col[1], sky_col[2]);

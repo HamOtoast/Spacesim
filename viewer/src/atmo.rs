@@ -73,7 +73,7 @@ impl AtmoParams {
                 ozone: [2.73e-3, 1.881e-3, 0.28e-3],
                 clouds: true,
                 exposure: 0.25,
-                ..p(8.0, 1.2, 100.0, [6.9e-3, 13.558e-3, 26.5e-3], [9.0e-3; 3], [10.0e-3; 3], 0.8)
+                ..p(8.0, 1.2, 100.0, [6.9e-3, 13.558e-3, 26.5e-3], [18.0e-3; 3], [20.0e-3; 3], 0.8)
             },
             // Venus: an unbroken deck of sulphuric-acid droplets 48-70 km up, under
             // a thin haze; pale cream and nearly featureless in visible light
@@ -1220,7 +1220,9 @@ void render_ray(vec3 ro, vec3 rd, float tmax, float jitter, out vec3 L, out vec3
 }
 
 // ground albedo (imagery, display-referred) -> radiance on the tone curve's scale
-#define GROUND_K 4.0
+// (~E_SUN / pi: a Lambertian ground under the same sun as the haze in front of it;
+// at 4 the land drowned in haze from an airliner's height and looked dark from the ground)
+#define GROUND_K 5.5
 // linear radiance -> display, like a camera: a filmic curve (ACES fit: a toe
 // that keeps dark ocean dark, a shoulder that rolls bright cloud off instead of
 // clipping), then the sRGB-like gamma that lifts midtones and shadows
@@ -1301,7 +1303,7 @@ void main() {
         float geo = dot(n, atm_sun.xyz);
         float day = smoothstep(-0.15, 0.35, geo) * atm_sun.w;
         vec3 sky = atm_ray.rgb / max(atm_ray.b, 1e-6) * 0.2 * day + 0.002;
-        vec3 gc = pow(vec3(0.06, 0.13, 0.195), vec3(2.2)) * (sun_trans(p) * 1.25 * max(geo, 0.0) + sky);
+        vec3 gc = pow(vec3(0.052, 0.113, 0.169), vec3(2.2)) * (sun_trans(p) * 1.25 * max(geo, 0.0) + sky);
         col = tonemap(L + gc * T * GROUND_K);
         tr = 0.0;
     }
@@ -1313,6 +1315,14 @@ void main() {
     }
     col += (ign(gl_FragCoord.yx) - 0.5) / 255.0;
     gl_FragColor = vec4(col, tr);
+}"#;
+
+// The clouds' shadow at the camera (for things not drawn by the globe shader).
+const FS_PROBE: &str = r#"
+varying highp vec2 v_ndc;
+void main() {
+    float s = atm_cam.w > 0.0 ? cloud_shadow(atm_cam.xyz, 0.02) : 1.0;
+    gl_FragColor = vec4(s, s, s, 1.0);
 }"#;
 
 // Cloud pass 1: march one pixel of every k × k block of the full-resolution
@@ -1517,6 +1527,8 @@ pub struct Atmospheres {
     asset_dir: Option<std::path::PathBuf>,
     cloud_pipeline: Pipeline,
     resolve_pipeline: Pipeline,
+    probe_pipeline: Pipeline,
+    probe: (TextureId, RenderPass),
     targets: Option<CloudTargets>,
     current: usize,
     history: Option<CloudHistory>,
@@ -1622,7 +1634,10 @@ impl Atmospheres {
         rimgs.push("ccur".to_string());
         let resolve_pipeline = mk_pipe(ctx, FS_RESOLVE, rimgs, f4s(&["view_f", "view_r", "view_u", "pview_f", "pview_r", "pview_u", "pcam", "rs", "rs2"]));
         let black = tex(ctx, &[0, 0, 0, 255], 1, 1, TextureWrap::Clamp);
-        Self { pipeline, vb, ib, weather, cnoise, luts: HashMap::new(), albedo: HashMap::new(), asset_dir: asset_dir.map(|p| p.to_path_buf()), cloud_pipeline, resolve_pipeline, targets: None, current: 0, history: None, frame: 0, black, climate, neutral }
+        let probe_pipeline = mk_pipe(ctx, FS_PROBE, IMAGES.iter().map(|s| s.to_string()).collect(), f4s(&[]));
+        let pt = ctx.new_render_texture(TextureParams { width: 1, height: 1, format: TextureFormat::RGBA8, ..Default::default() });
+        let probe = (pt, ctx.new_render_pass(pt, None));
+        Self { pipeline, vb, ib, weather, cnoise, luts: HashMap::new(), albedo: HashMap::new(), asset_dir: asset_dir.map(|p| p.to_path_buf()), cloud_pipeline, resolve_pipeline, probe_pipeline, probe, targets: None, current: 0, history: None, frame: 0, black, climate, neutral }
     }
 
     /// `<name>_color.jpg` of body `b` as an equirectangular texture (u = 0 at
@@ -1826,6 +1841,31 @@ impl Atmospheres {
         f.u.mode[2] = 1.0;
         f.u.mode[3] = 1.0;
         f.u.cl[3] = full.0 as f32;
+    }
+
+    /// Fraction of sunlight the clouds let through at the camera (1 off Earth or above the clouds).
+    pub fn probe_shadow(&mut self, f: &AtmoFrame) -> f32 {
+        if f.u.oz[3] < 0.5 || f.params.cloud[3] > 0.5 {
+            return 1.0;
+        }
+        let ctx = unsafe { get_internal_gl() }.quad_context;
+        #[repr(C)]
+        struct ProbeU {
+            rect: [f32; 4],
+            atmo: AtmoU,
+        }
+        let mut au = f.u;
+        au.mode = [0.0; 4];
+        let u = ProbeU { rect: [-1.0, -1.0, 1.0, 1.0], atmo: au };
+        ctx.begin_pass(Some(self.probe.1), PassAction::Nothing);
+        ctx.apply_pipeline(&self.probe_pipeline);
+        ctx.apply_bindings(&Bindings { vertex_buffers: vec![self.vb], index_buffer: self.ib, images: vec![f.images[0], f.images[1], f.images[2], self.black, f.images[4]] });
+        ctx.apply_uniforms(UniformsSource::table(&u));
+        ctx.draw(0, 6, 1);
+        ctx.end_render_pass();
+        let mut px = [255u8; 4];
+        ctx.texture_read_pixels(self.probe.0, &mut px);
+        px[0] as f32 / 255.0
     }
 
     /// Draw the sky / atmosphere over what is on screen: rgb + dst × transmittance.
