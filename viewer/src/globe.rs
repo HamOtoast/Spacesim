@@ -521,7 +521,7 @@ void main() {
     float bright = smoothstep(0.28, 0.6, lum);
     // (towards a warm grey a little short of blue: the haze in front adds the blue,
     // and red land plus blue haze otherwise reads magenta)
-    albedo = mix(albedo, vec3(lum) * vec3(1.08, 0.98, 0.82), (0.08 + 0.2 * pink + 0.15 * bright) * land);
+    albedo = mix(albedo, vec3(lum) * vec3(1.08, 0.98, 0.82), (0.08 + 0.38 * pink + 0.15 * bright) * land);
     albedo *= 1.0 - (0.36 * bright + 0.15 * smoothstep(0.16, 0.4, lum)) * land;
     // ...but darker land (forest, savanna, laterite) came out cold and lost under
     // the haze next to photos (Madagascar read blue-grey, R < B): lift and warm it
