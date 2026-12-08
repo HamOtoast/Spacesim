@@ -1092,7 +1092,7 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
             // tops: that contrast is what makes a cloud field look 3-D from above)
             vec3 amb = (sky * (0.3 + 0.7 * hn) + vec3(0.2) * (1.0 - hn) * 0.3) * day * E_SUN * 0.02 * exp(-od * 0.12)
                 // light bounced off the ground and the cloud field lights the bases grey, not black
-                + vec3(0.9, 0.9, 0.85) * day * E_SUN * 0.004 * (1.0 - hn);
+                + vec3(0.85, 0.88, 0.92) * day * E_SUN * 0.011 * (1.0 - hn);
             // (sunlit tops of real cumulus sit at the white point: 245-255 in a photo)
             vec3 S = sunc * ms * powder * 4.2 + amb;
             float tr = exp(-ext * dt);
