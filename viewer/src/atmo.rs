@@ -73,7 +73,7 @@ impl AtmoParams {
                 ozone: [2.73e-3, 1.881e-3, 0.28e-3],
                 clouds: true,
                 exposure: 0.25,
-                ..p(8.0, 1.2, 100.0, [6.9e-3, 13.558e-3, 26.5e-3], [18.0e-3; 3], [20.0e-3; 3], 0.8)
+                ..p(8.0, 0.8, 100.0, [6.9e-3, 13.558e-3, 26.5e-3], [40.0e-3; 3], [44.0e-3; 3], 0.8)
             },
             // Venus: an unbroken deck of sulphuric-acid droplets 48-70 km up, under
             // a thin haze; pale cream and nearly featureless in visible light
@@ -1307,7 +1307,11 @@ void main() {
         float geo = dot(n, atm_sun.xyz);
         float day = smoothstep(-0.15, 0.35, geo) * atm_sun.w;
         vec3 sky = atm_ray.rgb / max(atm_ray.b, 1e-6) * 0.2 * day + 0.002;
-        vec3 gc = pow(vec3(0.052, 0.113, 0.169), vec3(2.2)) * (sun_trans(p) * 1.25 * max(geo, 0.0) + sky);
+        // sea, or (over land, from the climate map) a dry-grass tone, so the
+        // slivers this shows through between terrain patches do not read as lines
+        float landf = CL_KIND < 0.5 ? climate_at((atm_body * vec4(p, 0.0)).xyz).a : 0.0;
+        vec3 gcol = mix(vec3(0.052, 0.113, 0.169), vec3(0.36, 0.32, 0.2), landf);
+        vec3 gc = pow(gcol, vec3(2.2)) * (sun_trans(p) * 1.25 * max(geo, 0.0) + sky);
         col = tonemap(L + gc * T * GROUND_K);
         tr = 0.0;
     }
@@ -1533,6 +1537,11 @@ pub struct Atmospheres {
     resolve_pipeline: Pipeline,
     probe_pipeline: Pipeline,
     probe: (TextureId, RenderPass),
+    /// the probe's last reading, smoothed: the camera's auto-exposure meters on it
+    shade: f32,
+    /// this frame's exposure relative to the body's base exposure (night and
+    /// meter), for things that tone-map themselves (ship, ground scatter)
+    pub exp_scale: f32,
     targets: Option<CloudTargets>,
     current: usize,
     history: Option<CloudHistory>,
@@ -1641,7 +1650,7 @@ impl Atmospheres {
         let probe_pipeline = mk_pipe(ctx, FS_PROBE, IMAGES.iter().map(|s| s.to_string()).collect(), f4s(&[]));
         let pt = ctx.new_render_texture(TextureParams { width: 1, height: 1, format: TextureFormat::RGBA8, ..Default::default() });
         let probe = (pt, ctx.new_render_pass(pt, None));
-        Self { pipeline, vb, ib, weather, cnoise, luts: HashMap::new(), albedo: HashMap::new(), asset_dir: asset_dir.map(|p| p.to_path_buf()), cloud_pipeline, resolve_pipeline, probe_pipeline, probe, targets: None, current: 0, history: None, frame: 0, black, climate, neutral }
+        Self { pipeline, vb, ib, weather, cnoise, luts: HashMap::new(), albedo: HashMap::new(), asset_dir: asset_dir.map(|p| p.to_path_buf()), cloud_pipeline, resolve_pipeline, probe_pipeline, probe, shade: 1.0, exp_scale: 1.0, targets: None, current: 0, history: None, frame: 0, black, climate, neutral }
     }
 
     /// `<name>_color.jpg` of body `b` as an equirectangular texture (u = 0 at
@@ -1716,6 +1725,13 @@ impl Atmospheres {
         // city lights show, as in the ISS night photography
         let geo = c.normalize_or_zero().dot(sun) as f32;
         let night = if p.clouds && p.cloud[3] < 0.5 { 1.0 + 11.0 * smoothstep32(0.12, -0.3, geo) } else { 1.0 };
+        // ...and near the ground it meters the scene: in cloud shade or under a low
+        // sun it opens up (about a stop), as a photographer's camera would
+        let low = 1.0 - smoothstep32(5.0, 30.0, (c.length() - p.ground as f64) as f32);
+        let light = self.shade * smoothstep32(0.0, 0.5, geo).max(0.05);
+        let meter = if p.clouds && p.cloud[3] < 0.5 { 1.0 + low * (1.0 / (0.5 + 0.5 * light) - 1.0).min(1.0) } else { 1.0 };
+        let night = night * meter;
+        self.exp_scale = night;
         let coverage = std::env::var("VIEWER_CLOUDS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
         let u = AtmoU {
             a: [p.ground, p.top, p.h_r, p.h_m],
@@ -1869,7 +1885,9 @@ impl Atmospheres {
         ctx.end_render_pass();
         let mut px = [255u8; 4];
         ctx.texture_read_pixels(self.probe.0, &mut px);
-        px[0] as f32 / 255.0
+        let s = px[0] as f32 / 255.0;
+        self.shade += (s - self.shade) * 0.1;
+        s
     }
 
     /// Draw the sky / atmosphere over what is on screen: rgb + dst × transmittance.

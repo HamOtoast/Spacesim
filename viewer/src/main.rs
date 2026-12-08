@@ -800,13 +800,15 @@ async fn main() {
                 let gb = app.sys().body(gid);
                 let inv = rot.conjugate();
                 let ship_bf = (gid == frame_body).then(|| inv.rotate(ship_pos));
-                let exposure = atmo::AtmoParams::of(gb).map(|p| p.exposure);
+                let exposure = atmo::AtmoParams::of(gb).map(|p| p.exposure * atmos.exp_scale);
                 scatter.draw(gb, inv.rotate(-rel), rel, rot, ship_bf, sun_dir, sun_light, ambient, exposure);
                 // (macroquad batches the scatter: flush it now, so it lands before the
                 // ship, which then paints over any of its cast-shadow quads)
                 unsafe { get_internal_gl() }.flush();
             }
-            ship_model.draw(app.vessel(), cam, sun_dir, sun_light, ambient, (down, shine), pressure, ground);
+            // the camera's exposure (night, metering) applies to the hull too
+            let xk = if ground_ctx.is_some() { atmos.exp_scale } else { 1.0 };
+            ship_model.draw(app.vessel(), cam, sun_dir, sun_light * xk, ambient * xk, (down, shine * xk), pressure, ground);
         }
         set_default_camera();
 
