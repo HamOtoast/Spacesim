@@ -706,6 +706,18 @@ async fn main() {
                 // sky first (rays that hit the ground are the globe's), then the ground through the air
                 atmos.draw(f, &view, true, None);
             }
+            // the ship's shadow on the ground: hull and engine bell as two capsules
+            globes.shadow = [[0.0; 4]; 4];
+            if !app.map_mode && !app.universe.crafts[SHIP].destroyed {
+                let v = app.vessel();
+                let o = v.body.point_to_world(DVec3::ZERO) - cam;
+                let pt = |y: f64, r: f64| {
+                    let p = o + v.body.orientation.rotate(DVec3::new(0.0, y, 0.0));
+                    [p.x as f32, p.y as f32, p.z as f32, r as f32]
+                };
+                let top = ship::SM_LENGTH * 0.5;
+                globes.shadow = [pt(-top + 0.3, ship::SM_RADIUS - 0.05), pt(top + ship::CM_HEIGHT * 0.45, 0.0), pt(-top - 0.6, 0.95), pt(-top - 2.6, 0.0)];
+            }
             globes.draw(gid, b, rel, rot, sun, vis, &view, af.as_ref());
         }
         set_camera(&Renderer::true_scale_camera(&view));

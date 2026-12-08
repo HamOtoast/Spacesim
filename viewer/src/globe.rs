@@ -354,6 +354,8 @@ struct Uniforms {
     node_center: [f32; 4],
     sun_dir: [f32; 4],
     flags: [f32; 4],
+    /// the ship as two capsules for its shadow: endpoints (camera-relative m), w: radius
+    shadow: [[f32; 4]; 4],
     atm: crate::atmo::AtmoU,
 }
 
@@ -367,6 +369,8 @@ pub struct Globes {
     detail: TextureId,
     asset_dir: Option<PathBuf>,
     _keep: Vec<Texture2D>,
+    /// set each frame: the ship's shadow-casting capsules (see `Uniforms::shadow`); radius 0 = none
+    pub shadow: [[f32; 4]; 4],
 }
 
 fn shading(b: &CelestialBody) -> Shading {
@@ -420,6 +424,29 @@ uniform sampler2D detail;
 uniform vec4 sun_dir;   // xyz world, w: sun visible (eclipse) 0..1
 uniform vec4 flags;     // x: night lights, y: ocean, z: has atmosphere, w: metres per pixel per metre of distance
 uniform mat4 model;     // body-fixed → world (rotation part)
+uniform vec4 sh_a0;     // ship shadow capsules: endpoints (camera-relative m), a.w: radius
+uniform vec4 sh_b0;
+uniform vec4 sh_a1;
+uniform vec4 sh_b1;
+
+// light reaching p past a capsule a–b of radius r, with the penumbra of the sun's disc
+float capsule_shadow(vec3 p, vec3 l, vec3 a, vec3 b, float r) {
+    vec3 ba = b - a;
+    float bb = max(dot(ba, ba), 1e-6);
+    float bl = dot(ba, l);
+    vec3 pa = p - a;
+    float den = bb - bl * bl;
+    float u = den > 1e-6 ? clamp((dot(ba, pa) - bl * dot(l, pa)) / den, 0.0, 1.0) : 0.0;
+    float s = max(dot(a + ba * u - p, l), 0.0);
+    u = clamp(dot(p + l * s - a, ba) / bb, 0.0, 1.0);
+    float dd = length(p + l * s - (a + ba * u));
+    float pen = 0.0047 * s + 0.04;
+    return smoothstep(r - pen, r + pen, dd);
+}
+float ship_shadow(vec3 p, vec3 l) {
+    if (sh_a0.w <= 0.0 || length(p - sh_a0.xyz) > 400.0) return 1.0;
+    return capsule_shadow(p, l, sh_a0.xyz, sh_b0.xyz, sh_a0.w) * capsule_shadow(p, l, sh_a1.xyz, sh_b1.xyz, sh_a1.w);
+}
 
 // tiling noise, triplanar in body-fixed axes; one repeat per `scale` metres
 float tri(vec3 p, vec3 w, float scale) {
@@ -511,6 +538,7 @@ void main() {
         vec3 p = ro + rd * dk;
         vec3 sunc = sun_trans(p) * 1.25;
         if (atm_oz.w > 0.5) sunc *= cloud_shadow(p, dk * atm_cl.y);
+        sunc *= ship_shadow(v_world, l);
         float lambert = max(dot(n, l), 0.0) * (1.0 + dsum * 0.8);
         float day = smoothstep(-0.15, 0.35, geo) * sun_dir.w;
         vec3 sky = atm_ray.rgb / max(atm_ray.b, 1e-6) * 0.07 * day + 0.002;
@@ -518,7 +546,7 @@ void main() {
         render_ray(ro, rd, dk, ign(gl_FragCoord.xy), L, T);
     } else {
         float term = smoothstep(-0.01, 0.01, geo);
-        float lambert = max(dot(n, l), 0.0) * term * sun_dir.w * (1.0 + dsum * 0.8);
+        float lambert = max(dot(n, l), 0.0) * term * sun_dir.w * (1.0 + dsum * 0.8) * ship_shadow(v_world, l);
         c = albedo * (0.004 + 1.12 * lambert) + vec3(1.0, 0.92, 0.8) * glint * term * sun_dir.w;
     }
     // city lights
@@ -550,6 +578,10 @@ impl Globes {
                             UniformDesc::new("node_center", UniformType::Float4),
                             UniformDesc::new("sun_dir", UniformType::Float4),
                             UniformDesc::new("flags", UniformType::Float4),
+                            UniformDesc::new("sh_a0", UniformType::Float4),
+                            UniformDesc::new("sh_b0", UniformType::Float4),
+                            UniformDesc::new("sh_a1", UniformType::Float4),
+                            UniformDesc::new("sh_b1", UniformType::Float4),
                         ]
                         .into_iter()
                         .chain(crate::atmo::uniform_descs())
@@ -575,7 +607,7 @@ impl Globes {
         let black = ctx.new_texture_from_rgba8(1, 1, &[0, 0, 0, 255]);
         let detail = detail_texture(ctx);
         let threads = std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1).clamp(1, 4));
-        Self { pipeline, ib, pool: Pool::new(threads), bodies: HashMap::new(), frame: 0, black, detail, asset_dir: asset_dir.map(Path::to_path_buf), _keep: vec![] }
+        Self { pipeline, ib, pool: Pool::new(threads), bodies: HashMap::new(), frame: 0, black, detail, asset_dir: asset_dir.map(Path::to_path_buf), _keep: vec![], shadow: [[0.0; 4]; 4] }
     }
 
     fn body_globe(&mut self, id: BodyId, b: &CelestialBody) -> &mut BodyGlobe {
@@ -876,6 +908,7 @@ impl Globes {
                 node_center: [patch.center.x as f32, patch.center.y as f32, patch.center.z as f32, 0.0],
                 sun_dir: [sun_dir.x as f32, sun_dir.y as f32, sun_dir.z as f32, sun_visible],
                 flags,
+                shadow: self.shadow,
                 atm,
             };
             ctx.apply_bindings(&Bindings { vertex_buffers: vec![patch.vb], index_buffer: self.ib, images: vec![tex, night, detail, atm_images[0], atm_images[1], atm_images[2], atm_images[3]] });
