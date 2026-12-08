@@ -56,13 +56,19 @@ impl AtmoParams {
             mie_g,
             ozone: [0.0; 3],
             clouds: false,
-            exposure: 1.0,
+            // camera exposure for the filmic curve in `tonemap` (Earth's is set below)
+            exposure: 0.6,
         };
         Some(match b.name.as_str() {
+            // The three channels are the sRGB primaries (~615, 550, 465 nm), not the
+            // usual 680/550/440 nm: Rayleigh ∝ λ⁻⁴ from the 550 nm value, and ozone's
+            // Chappuis band (peak ~600 nm) absorbs red most and blue hardly at all.
+            // With the 680/440 set the haze and limb come out lavender next to photos.
             "Earth" => AtmoParams {
-                ozone: [0.650e-3, 1.881e-3, 0.085e-3],
+                ozone: [2.73e-3, 1.881e-3, 0.28e-3],
                 clouds: true,
-                ..p(8.0, 1.2, 100.0, [5.802e-3, 13.558e-3, 33.1e-3], [3.996e-3; 3], [4.40e-3; 3], 0.8)
+                exposure: 0.25,
+                ..p(8.0, 1.2, 100.0, [6.9e-3, 13.558e-3, 26.5e-3], [10.0e-3; 3], [11.1e-3; 3], 0.8)
             },
             // suspended dust: butterscotch sky
             "Mars" => p(11.1, 11.1, 120.0, [0.25e-3, 0.6e-3, 1.4e-3], [36e-3, 26e-3, 17e-3], [40e-3, 34e-3, 30e-3], 0.76),
@@ -422,7 +428,8 @@ const float CL_BOT = 1.2;
 const float CL_TOP = 11.0;
 const float CI_ALT = 11.5;
 const float SIGMA = 7.0;
-const int CL_STEPS = 96;
+const int CL_STEPS = 96;      // from above the clouds
+const int CL_STEPS_MAX = 160;  // from under or inside them (long grazing paths)
 
 vec2 sphere_hit(vec3 ro, vec3 rd, float r) {
     float b = dot(ro, rd);
@@ -558,6 +565,29 @@ float cloud_density(vec3 p, float fp) {
     vec4 nm = noise3(bf / 60.0 + vec3(3.0, 7.0, 1.0));
     float med = clamp(remap(nm.r, (nm.g * 0.6 + nm.b * 0.4) - 1.0, 1.0, 0.0, 1.0), 0.0, 1.0);
 
+    // ---- fair-weather (trade) cumulus: ~1 km cells lined up in streets along the wind
+    float fw = smoothstep(0.12, 0.3, ty) * (1.0 - smoothstep(0.5, 0.68, ty));
+    if (fw > 0.0) {
+        float fs = smoothstep(0.12, 0.8, fp);
+        float small = 0.5;
+        if (fs < 1.0) {
+            vec4 ns = noise3(bf / 7.0 + vec3(9.0, 4.0, 2.0 + atm_cl.x * 3e-6));
+            small = mix(clamp(remap(ns.r, (ns.g * 0.6 + ns.b * 0.4) - 1.0, 1.0, 0.0, 1.0), 0.0, 1.0), 0.5, fs);
+        }
+        // roll vortices: bands ~6 km apart running east-west, broken every few tens of km
+        vec3 nn = normalize(bf);
+        vec3 east = normalize(vec3(-nn.y, nn.x, 0.0) + vec3(1e-6));
+        float across = dot(bf, cross(nn, east));
+        float along = dot(bf, east);
+        float roll = 0.5 + 0.5 * sin(across * 1.05 + 2.0 * nm.g);
+        float st = noise3(vec3(along / 90.0, across / 14.0, 0.37)).r;
+        float org = mix(0.5, roll * 0.55 + st * 0.6, 1.0 - smoothstep(0.6, 3.0, fp));
+        cell = mix(cell, small * 0.75 + org * 0.45 - 0.1, fw);
+    }
+    // between thunderstorm towers the shallow cumulus is scattered, not a sheet
+    float cbw = smoothstep(0.68, 0.95, ty) * smoothstep(0.15, 0.5, cov);
+    float covs = mix(cov, cov * 0.5, cbw);
+
     // ---- convective family: stratocumulus, cumulus, towering cumulus, cumulonimbus
     float d = 0.0;
     float topk = ty < 0.35 ? mix(2.2, 3.4, ty / 0.35) : mix(3.4, CL_TOP - 0.4, smoothstep(0.35, 1.0, ty));
@@ -569,13 +599,12 @@ float cloud_density(vec3 p, float fp) {
         // stratocumulus: closed cells ~15 km across, lumpy inside
         float x = mix(cluster * 0.45 + cell * 0.8, med * 0.55 + cell * 0.35 + 0.3, sc);
         // threshold rises with height: flat bases, rounded (cauliflower) domes
-        float thr = 0.98 - cov * 0.8 + mix(0.55 * hr * hr, 0.25 * hr, sc);
+        float thr = 0.98 - covs * 0.8 + mix(0.55 * hr * hr, 0.25 * hr, sc);
         d = soft_ramp(x, thr, thr + 0.16, spread) * smoothstep(0.0, 0.05, hr);
         far = fc;
     }
     // ---- cumulonimbus: wide towers to the tropopause, flat anvils spreading far
     // beyond them, an overshooting dome over the strongest updrafts
-    float cbw = smoothstep(0.68, 0.95, ty) * smoothstep(0.15, 0.5, cov);
     if (cbw > 0.0) {
         float core = med * 0.65 + cluster * 0.55;
         float hn2 = (h - CL_BOT) / (CL_TOP - 0.8 - CL_BOT);
@@ -653,14 +682,21 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
     // steps grow in proportion to distance (a constant size on screen): tens of
     // metres in the cloud just overhead, kilometres near the horizon or from orbit
     float c0s = max(c0, 0.4);
-    float gr = pow((c0s + len) / c0s, 1.0 / float(CL_STEPS)) - 1.0;
+    bool above = length(ro) > atm_a.x + CL_TOP;
+    float nsteps = above ? float(CL_STEPS) : float(CL_STEPS_MAX);
+    float gr = pow((c0s + len) / c0s, 1.0 / nsteps) - 1.0;
     float t = c0 + max(c0s * gr, 0.02) * jitter;
     vec3 sky = vec3(0.32, 0.5, 0.95);
-    for (int i = 0; i < CL_STEPS; i++) {
+    for (int i = 0; i < CL_STEPS_MAX; i++) {
+        if (float(i) >= nsteps) break;
         float dt = max(t * gr, 0.02);
         if (T < 0.02 || t > c0 + len) break;
         vec3 p = ro + rd * t;
-        float fp = t * atm_cl.y;
+        // a pixel's footprint stretches along the ray where it grazes the layer
+        // (distant clouds near the horizon): average over the geometric mean
+        // (from below, a distant cloud's side is a surface, not a stretched footprint)
+        float graze = above ? abs(dot(rd, normalize(p))) : 1.0;
+        float fp = t * atm_cl.y / sqrt(clamp(graze, 0.03, 1.0));
         float d = cloud_density(p, fp);
         if (d > 0.0) {
             float ext = d * SIGMA;
@@ -669,9 +705,9 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
             // multiple-scattering octaves (brighter, softer interiors) and silver lining
             float ms = 0.0;
             float a = 1.0, b = 1.0, g = 1.0;
-            for (int k = 0; k < 3; k++) {
+            for (int k = 0; k < 4; k++) {
                 ms += a * exp(-od * b) * (phase_hg(nu, 0.72 * g) * 0.7 + phase_hg(nu, -0.25 * g) * 0.3);
-                a *= 0.5; b *= 0.5; g *= 0.5;
+                a *= 0.6; b *= 0.35; g *= 0.5;
             }
             float powder = 1.0 - 0.8 * exp(-ext * 0.8);
             float hn = clamp((length(p) - atm_a.x - CL_BOT) / 6.0, 0.0, 1.0);
@@ -680,7 +716,7 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
             vec3 amb = (sky * (0.3 + 0.7 * hn) + vec3(0.2) * (1.0 - hn) * 0.3) * day * E_SUN * 0.04 * exp(-od * 0.08)
                 // light bounced off the ground and the cloud field lights the bases grey, not black
                 + vec3(0.9, 0.9, 0.85) * day * E_SUN * 0.012 * (1.0 - hn);
-            vec3 S = sunc * ms * powder * 2.4 + amb;
+            vec3 S = (sunc * ms * powder * 2.4 + amb) * 1.6;
             float tr = exp(-ext * dt);
             float w = T * (1.0 - tr);
             L += S * w;
@@ -806,9 +842,14 @@ void render_ray(vec3 ro, vec3 rd, float tmax, float jitter, out vec3 L, out vec3
 }
 
 // ground albedo (imagery, display-referred) -> radiance on the tone curve's scale
-#define GROUND_K 1.35
+#define GROUND_K 4.0
+// linear radiance -> display, like a camera: a filmic curve (ACES fit: a toe
+// that keeps dark ocean dark, a shoulder that rolls bright cloud off instead of
+// clipping), then the sRGB-like gamma that lifts midtones and shadows
 vec3 tonemap(vec3 L) {
-    return 1.0 - exp(-L * atm_cam.w);
+    vec3 x = max(L, vec3(0.0)) * atm_cam.w;
+    vec3 f = clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+    return pow(f, vec3(1.0 / 2.2));
 }
 
 // fraction of sunlight that gets through the clouds to the point p on the ground;
@@ -818,11 +859,14 @@ float cloud_shadow(vec3 p, float fp) {
     float mu = max(dot(normalize(p), l), 0.08);
     float hp = length(p) - atm_a.x;
     float od = 0.0;
+    // sunlight sees a cloud's full density (like light_od), not the view's area average
+    cl_thin = 0.0;
     for (int k = 0; k < 5; k++) {
         float ht = 1.7 + float(k) * float(k) * 0.5;   // 1.7, 2.2, 3.7, 6.2, 9.7 km
         if (ht > hp) od += cloud_density(p + l * (ht - hp) / mu, fp) * (0.7 + float(k) * 0.4);
     }
-    return exp(-od * 2.6);
+    cl_thin = 1.0;
+    return exp(-od * 4.0);
 }
 
 float ign(vec2 px) {
@@ -870,7 +914,7 @@ void main() {
         float geo = dot(n, atm_sun.xyz);
         float day = smoothstep(-0.15, 0.35, geo) * atm_sun.w;
         vec3 sky = atm_ray.rgb / max(atm_ray.b, 1e-6) * 0.07 * day + 0.002;
-        vec3 gc = vec3(0.067, 0.122, 0.224) * (sun_trans(p) * 1.25 * max(geo, 0.0) + sky);
+        vec3 gc = pow(vec3(0.06, 0.13, 0.195), vec3(2.2)) * (sun_trans(p) * 1.25 * max(geo, 0.0) + sky);
         col = tonemap(L + gc * T * GROUND_K);
         tr = 0.0;
     }

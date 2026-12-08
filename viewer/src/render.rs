@@ -559,7 +559,12 @@ impl Renderer {
                 tc > 0.0 && tc < max_dist && (c - dir * tc).length() < b.radius
             })
         };
+        // planets as points of light: lost in a daylit sky, like the stars
+        let dot_alpha = ((star_brightness - 0.05) / 0.35).clamp(0.0, 1.0);
         for (id, d_vec) in dots {
+            if dot_alpha <= 0.0 {
+                break;
+            }
             let dir = d_vec.normalize();
             if occluded(dir, d_vec.length() * 0.999) {
                 continue;
@@ -569,7 +574,7 @@ impl Renderer {
                 let phase = 0.5 * (1.0 - dir.dot(to_sun)) as f32;
                 let a = 0.35 + 0.65 * phase;
                 let c = sys.body(id).color;
-                draw_circle(p.x, p.y, 1.6, Color::new(c[0] * a + 0.2, c[1] * a + 0.2, c[2] * a + 0.2, 1.0));
+                draw_circle(p.x, p.y, 1.6, Color::new(c[0] * a + 0.2, c[1] * a + 0.2, c[2] * a + 0.2, dot_alpha));
             }
         }
 

@@ -477,7 +477,7 @@ void main() {
     float d2 = (tri(v_detail, tw, 32.0) - 0.5) * k2;
     float d3 = (tri(v_detail, tw, 4.0) - 0.5) * k3;
     float d4 = k4 > 0.0 ? (tri(v_detail, tw, 0.5) - 0.5) * k4 : 0.0;
-    float dsum = (d1 * 0.5 + d2 * 0.6 + d3 * 0.55 + d4 * 0.5) * land;
+    float dsum = max((d1 * 0.5 + d2 * 0.6 + d3 * 0.55 + d4 * 0.5) * land, -0.45);
     albedo *= 1.0 + dsum;
     // Up close the imagery (hundreds of metres per pixel) is one flat colour, so
     // the ground's look comes from procedural cover: darker, greener patches of
@@ -489,8 +489,10 @@ void main() {
         float p1 = tri(v_detail * 1.0 + 300.0, tw, 128.0);
         float p2 = tri(v_detail + 700.0, tw, 16.0);
         float scrub = smoothstep(0.42, 0.62, p1 * 0.65 + p2 * 0.45 - 0.1 + 0.25 * green);
-        vec3 plant = albedo * vec3(0.62, 0.78, 0.55);
-        vec3 soil = albedo * vec3(1.18, 1.1, 1.0);
+        // dry scrub is grey-brown, green only where the imagery says it is green
+        vec3 plant = albedo * mix(vec3(0.78, 0.76, 0.68), vec3(0.62, 0.8, 0.55), green);
+        // bare soil and dry grass: straw to reddish tan
+        vec3 soil = albedo * vec3(1.22, 1.1, 0.9);
         albedo = mix(albedo, mix(soil, plant, scrub), k0 * 0.85);
         // micro relief: height from the same noise, its slope bends the normal
         vec3 nb = normalize(v_nbf);
@@ -513,14 +515,19 @@ void main() {
     // the mosaic's land is a touch over-saturated and magenta next to photos
     // taken through the whole atmosphere: pull it towards a neutral tan
     float lum = dot(albedo, vec3(0.3, 0.55, 0.15));
-    albedo = mix(albedo, vec3(lum) * vec3(1.05, 1.0, 0.88), 0.18 * land);
+    // pink-red (high R, low G) is pulled hardest; bright desert is toned down a little
+    float pink = clamp((albedo.r - albedo.g) * 4.0 - (albedo.g - albedo.b) * 2.0, 0.0, 1.0);
+    albedo = mix(albedo, vec3(lum) * vec3(1.06, 1.0, 0.9), (0.2 + 0.25 * pink) * land);
+    albedo *= 1.0 - 0.18 * smoothstep(0.3, 0.6, lum) * land;
     float water = 0.0;
     if (flags.y > 0.5) {
         // open sea: deep water drawn here (the imagery only has the shallows)
-        vec3 deep = vec3(0.067, 0.122, 0.224);
+        vec3 deep = vec3(0.06, 0.13, 0.195);
         albedo = mix(albedo, deep, smoothstep(40.0, 160.0, depth));
         water = smoothstep(-1.0, 3.0, depth);
     }
+    // the imagery is sRGB-encoded: light it in linear units (tonemap() re-encodes)
+    albedo = pow(max(albedo, vec3(0.0)), vec3(2.2));
     float geo = dot(up, l);
     vec3 hv = normalize(l + v);
     float nh = max(dot(up, hv), 0.0);
@@ -559,6 +566,7 @@ void main() {
     // ground and air through the same tone curve, so bright desert under blue
     // haze rolls off together instead of clipping red and turning pink
     if (flags.z > 0.5) c = tonemap(c * T * GROUND_K + L) + (ign(gl_FragCoord.yx) - 0.5) / 255.0;
+    else c = pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
     gl_FragColor = vec4(c, 1.0);
 }"#;
 
