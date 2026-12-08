@@ -305,7 +305,7 @@ void main() {
     vec3 g = vec3(vn(vlp * 17.0 + vec3(7.4, 7.3, 7.3)), vn(vlp * 17.0 + vec3(7.3, 7.4, 7.3)), vn(vlp * 17.0 + vec3(7.3, 7.3, 7.4))) - lf;
     // ragged foliage outline: near the silhouette, leaf gaps are holes
     float edge = 1.0 - abs(dot(n, v));
-    if (leafk > 0.5 && edge > 0.45 && cl + edge * 0.5 < 0.62 + 0.35 * smoothstep(0.45, 0.95, edge) - 0.25) discard;
+    if (leafk > 0.5 && cl < smoothstep(0.3, 0.85, edge) * 0.85) discard;
     n = normalize(n + g * 6.0 * leafk);
     float lam = max(dot(n, l), 0.0) * gap;
     // leaves and blades pass light through (translucency in colour alpha)
