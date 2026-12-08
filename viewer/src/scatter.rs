@@ -135,7 +135,9 @@ impl Build {
         let first = self.v.len() as u16;
         let centre = base + up * (rv - sink);
         // random lumps: a few bumps in fixed directions
-        let bumps: Vec<(DVec3, f64)> = (0..5)
+        // foliage (translucent) gets more, smaller lumps and dappled leaf tones
+        let leafy = c[3] > 100;
+        let bumps: Vec<(DVec3, f64)> = (0..if leafy { 10 } else { 5 })
             .map(|_| {
                 let d = DVec3::new(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)).normalize_or_zero();
                 (d, rng.range(-rough, rough))
@@ -157,6 +159,13 @@ impl Build {
                 let p = centre + local;
                 let n = (e1 * (d.x / r) + up * (dy / rv) + e2 * (d.z / r)).normalize_or_zero();
                 let h = (p - base).dot(up);
+                let c = if leafy {
+                    // sunlit leaf clusters and dark gaps between them
+                    let t = rng.range(0.72, 1.18);
+                    [(c[0] as f64 * t).min(255.0) as u8, (c[1] as f64 * t).min(255.0) as u8, (c[2] as f64 * t).min(255.0) as u8, c[3]]
+                } else {
+                    c
+                };
                 self.vert(p, n, h, c);
             }
         }
@@ -389,9 +398,16 @@ impl Scatter {
                             out.tuft(base, up, e1, e2, size, &mut rng, &[[168, 150, 96], [150, 136, 84], [128, 122, 72], [112, 112, 64], [178, 162, 112]]);
                         }
                         Kind::Shrub => {
+                            // a bush is a clump of several leafy masses, not one smooth dome
                             let r = rng.range(0.4, 1.4) * k;
-                            let c = [[78, 88, 46], [92, 92, 54], [70, 78, 44], [104, 98, 62]][(rng.f() * 4.0) as usize % 4];
-                            out.blob(base, up, e1, e2, r, r * rng.range(0.55, 0.8), r * 0.15, 4, 8, &mut rng, 0.35, [c[0], c[1], c[2], 160]);
+                            let c = [[62, 72, 38], [74, 78, 44], [56, 64, 36], [84, 82, 52]][(rng.f() * 4.0) as usize % 4];
+                            let parts = 2 + (rng.f() * 4.0) as usize;
+                            for q in 0..parts {
+                                let a = rng.range(0.0, std::f64::consts::TAU);
+                                let off = if q == 0 { DVec3::ZERO } else { (e1 * a.cos() + e2 * a.sin()) * r * rng.range(0.35, 0.75) };
+                                let rr = r * if q == 0 { 0.75 } else { rng.range(0.4, 0.65) };
+                                out.blob(base + off, up, e1, e2, rr, rr * rng.range(0.6, 0.95), rr * 0.2, 5, 9, &mut rng, 0.45, [c[0], c[1], c[2], 160]);
+                            }
                         }
                         Kind::Tree => {
                             let h = rng.range(3.0, 7.0) * k;
@@ -399,10 +415,10 @@ impl Scatter {
                             // savanna crown: wide and flat, a couple of clumps
                             let cr = h * rng.range(0.45, 0.7);
                             let c = [[64, 78, 40], [72, 84, 46], [58, 70, 38]][(rng.f() * 3.0) as usize % 3];
-                            for _ in 0..2 {
-                                let off = (e1 * rng.range(-0.3, 0.3) + e2 * rng.range(-0.3, 0.3)) * cr;
+                            for _ in 0..(3 + (rng.f() * 3.0) as usize) {
+                                let off = (e1 * rng.range(-0.45, 0.45) + e2 * rng.range(-0.45, 0.45)) * cr;
                                 let top = base + up * (h * rng.range(0.85, 1.0)) + off;
-                                out.blob(top, up, e1, e2, cr * rng.range(0.7, 1.0), cr * 0.32, 0.0, 4, 9, &mut rng, 0.3, [c[0], c[1], c[2], 170]);
+                                out.blob(top, up, e1, e2, cr * rng.range(0.45, 0.75), cr * 0.28, 0.0, 4, 9, &mut rng, 0.4, [c[0], c[1], c[2], 170]);
                             }
                         }
                         Kind::Rock { min, max } => {
