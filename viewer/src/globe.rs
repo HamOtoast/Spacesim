@@ -493,6 +493,9 @@ void main() {
         // bare soil and dry grass: straw to reddish tan
         vec3 soil = albedo * vec3(1.35, 1.18, 0.92);
         albedo = mix(albedo, mix(soil, plant, scrub), k0 * 0.85);
+        // dry savanna up close reads grey-brown in photos, not olive-yellow
+        float gl = dot(albedo, vec3(0.3, 0.55, 0.15));
+        albedo = mix(albedo, vec3(gl) * vec3(1.08, 1.0, 0.86), k0 * 0.35);
         // micro relief: height from the same noise, its slope bends the normal
         vec3 nb = normalize(v_nbf);
         vec3 t1 = normalize(cross(nb, abs(nb.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0)));

@@ -348,8 +348,11 @@ impl Scatter {
             ShaderSource::Glsl { vertex: VS, fragment: FS },
             MaterialParams {
                 pipeline_params: PipelineParams {
-                    depth_test: Comparison::LessOrEqual,
-                    depth_write: false,
+                    // the flattened meshes overlap (two faces of each blob, several
+                    // blobs per bush) and multiplied each other to black: write depth
+                    // and test strictly so a pixel is darkened once
+                    depth_test: Comparison::Less,
+                    depth_write: true,
                     color_blend: Some(BlendState::new(Equation::Add, BlendFactor::Zero, BlendFactor::OneMinusValue(BlendValue::SourceAlpha))),
                     ..Default::default()
                 },
