@@ -751,7 +751,9 @@ async fn main() {
                 None => ([1.0; 3], [0.0; 3]),
             };
             let sun_light = vec3(sun_col[0], sun_col[1], sun_col[2]) * lit;
-            let ambient = vec3(0.035, 0.037, 0.045) + vec3(sky_col[0], sky_col[1], sky_col[2]);
+            // (in the planet's shadow only starlight and airglow are left: the hull is
+            // a dark silhouette in a night photo, not lit grey)
+            let ambient = vec3(0.035, 0.037, 0.045) * (0.12 + 0.88 * lit) + vec3(sky_col[0], sky_col[1], sky_col[2]);
             // planet-shine: sunlight reflected by the planet below. Irradiance from a
             // Lambertian sphere ~ albedo × (1 − cos θ) for angular radius θ, times the
             // lit fraction of the disc we see (phase); coloured like the planet seen
