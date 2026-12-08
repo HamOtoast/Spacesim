@@ -900,7 +900,7 @@ float cloud_density(vec3 p, float fp) {
     }
     // between thunderstorm towers the shallow cumulus is scattered, not a sheet
     float cbw = smoothstep(0.68, 0.95, ty) * smoothstep(0.15, 0.5, cov);
-    float covs = mix(cov, cov * 0.5, cbw);
+    float covs = mix(cov, cov * 0.32, cbw);
 
     // ---- convective family: stratocumulus, cumulus, towering cumulus, cumulonimbus
     float d = 0.0;
@@ -929,7 +929,7 @@ float cloud_density(vec3 p, float fp) {
         float core = med * 0.65 + cluster * 0.55;
         float hn2 = (h - CL_BOT) / (CL_TOP - 0.8 - CL_BOT);
         // towers narrow a little with height; billowy flanks from the cell noise
-        float tt = 1.0 - 0.45 * cbw + 0.12 * hn2;
+        float tt = 1.0 - 0.6 * cbw + 0.12 * hn2;
         float tower = soft_ramp(core + 0.3 * (cell - 0.5), tt, tt + 0.1, spread * 0.5)
             * smoothstep(0.0, 0.03, hn2) * (1.0 - smoothstep(0.98, 1.0, hn2));
         // overshooting top: a dome above the anvil where the core is strongest
