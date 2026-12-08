@@ -9,6 +9,7 @@
 //!   VIEWER_SCREENSHOT=out.png  [VIEWER_FRAMES=n]  [VIEWER_TARGET=Mars] [VIEWER_LANDED=1]
 //!   [VIEWER_ALT=m] [VIEWER_MAP=1] [VIEWER_FOCUS=Earth] [VIEWER_MAP_DIST=m]
 //!   [VIEWER_MAP_YAW/PITCH] [VIEWER_CAM_YAW/PITCH/DIST] [VIEWER_ADVANCE=seconds]
+//!   [VIEWER_CAM_SUN_YAW=deg] (chase camera's angle from the sun line after a teleport; default 35)
 //!   [VIEWER_NO_HELP=1] [VIEWER_THROTTLE=0..1] [VIEWER_STEP=1] [VIEWER_MENU=1]
 //!   [VIEWER_GLOBE_DEBUG=1] (prints level-of-detail statistics)
 //!   [VIEWER_INC=deg] [VIEWER_NU_OFFSET=deg] (orbit inclination / move along the orbit)
@@ -220,8 +221,9 @@ impl App {
         let right = fwd.cross(up);
         let s = (sun - v.body.position).normalize();
         // camera offset direction is −fwd·cos(yaw) + right·sin(yaw): put it 35° off the sun line
+        // (VIEWER_CAM_SUN_YAW: another angle from the sun line, e.g. 180 to look into the sun)
         let yaw = s.dot(right).atan2(-s.dot(fwd)).to_degrees();
-        self.cam_yaw = yaw + 35.0;
+        self.cam_yaw = yaw + env_f64("VIEWER_CAM_SUN_YAW").unwrap_or(35.0);
     }
 
     fn teleport_landed(&mut self, id: BodyId) {
@@ -607,7 +609,8 @@ async fn main() {
     };
     app.menu = menu::Menu::new(app.target_idx);
     let mut globes = globe::Globes::new(dir.as_deref());
-    let mut atmos = atmo::Atmospheres::new();
+    let earth_terrain = app.universe.systems[0].body(earth).terrain.clone();
+    let mut atmos = atmo::Atmospheres::new(earth_terrain.as_deref());
     // which Earth dataset tools/earthdata built (a pyramid without a marker is a --full one)
     let earth_quality = dir.as_ref().filter(|d| d.join("earth/pyramid.txt").exists()).map(|d| {
         std::fs::read_to_string(d.join("earth/quality.txt")).map_or("full".to_string(), |s| s.trim().to_string())

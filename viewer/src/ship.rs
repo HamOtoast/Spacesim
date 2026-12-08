@@ -128,26 +128,27 @@ void main() {
     if (dot(n, v) < 0.0) n = -n; // two-sided (nozzle interior)
     vec3 d = max(dot(n, sun_dir), 0.0) * sun_light;
     vec3 h = normalize(sun_dir + v);
-    vec3 spec = pow(max(dot(n, h), 0.0), 40.0) * sun_light * color.a;
+    float metal = color.a;
+    vec3 spec = (pow(max(dot(n, h), 0.0), 90.0) * 2.5 + pow(max(dot(n, h), 0.0), 12.0) * 0.25) * sun_light * metal;
     // planet-shine: a source covering much of the sky, so the light wraps round
     float w = clamp(dot(n, fill_dir) * 0.6 + 0.4, 0.0, 1.0);
     vec3 fill = fill_color * w * w * 1.3;
     // linear lighting of the sRGB base colour, re-encoded for display
     vec3 base = pow(color.rgb, vec3(2.2));
-    vec3 c = base * (ambient + fill + d * 1.1) + spec * 0.6;
+    vec3 c = base * (ambient + fill + d * 1.1) * (1.0 - 0.55 * metal) + spec;
     // polished metal and foil mirror their surroundings: sky (or space) above the
     // horizon, the lit planet below it; stronger at grazing angles (Fresnel)
     vec3 rf = reflect(-v, n);
     float below = smoothstep(-0.05, 0.05, dot(rf, fill_dir));
     vec3 env = mix(ambient * 1.6, fill_color * 1.4 + ambient * 0.3, below);
-    float fres = 0.25 + 0.75 * pow(1.0 - max(dot(n, v), 0.0), 4.0);
-    c += env * color.a * fres * 0.5;
+    float fres = 0.5 + 0.5 * pow(1.0 - max(dot(n, v), 0.0), 4.0);
+    c += env * base * metal * fres;
     gl_FragColor = vec4(pow(1.0 - exp(-c * 1.1), vec3(1.0 / 2.2)), 1.0);
 }"#;
 
 /// Plume length [m] for a vacuum factor (1 = vacuum, 0 = sea level).
 fn plume_length(vac: f64) -> f64 {
-    16.0 + 24.0 * vac
+    32.0 + 8.0 * vac
 }
 
 /// SPS nozzle exit radius [m].
@@ -263,15 +264,15 @@ vec4 field(vec3 p) {
         float shock = 1.0 + (1.0 - V) * (0.5 * cells - 0.1);
         // air: a long translucent salmon-pink column; vacuum: a short warm glow
         // that fades from pale yellow to amber within a few metres, plus a long faint tail
-        float air = core * exp(-x / 14.0) * shock * 0.11;
-        float vglow = core * (exp(-x / 2.5) * 0.10 + exp(-x / 12.0) * 0.012);
-        vec3 cair = vec3(1.0, 0.72, 0.55);
+        float air = core * exp(-x / 24.0) * shock * 0.17;
+        float vglow = core * (exp(-x / 3.5) * 0.09 + exp(-x / 14.0) * 0.016);
+        vec3 cair = vec3(1.0, 0.64, 0.4);
         vec3 cvac = mix(vec3(0.55, 0.32, 0.2), vec3(1.0, 0.95, 0.75), exp(-x / 2.0));
         e += mix(cair * air, cvac * vglow, V) + mix(vec3(0.9, 0.45, 0.25), vec3(0.6, 0.45, 0.35), V) * halo * exp(-x / 10.0) * mix(0.02, 0.008, V);
         // sunlight scattered by the droplets and soot in the exhaust (neutral, forward-peaked)
         float nu = dot(normalize(vec3(1.0, 0.0, 0.0)), sun_l);
         float scat = (core * 0.6 + halo * 0.4) * p_sun.w * 0.02 * (0.4 + 1.6 * pow(0.5 + 0.5 * nu, 4.0));
-        e += vec3(0.92, 0.94, 1.0) * scat * mix(0.3, 1.0, V);
+        e += vec3(0.92, 0.95, 1.0) * scat * mix(0.3, 2.0, V);
         e *= fade;
     }
     // where the jet reaches the ground: exhaust and dust boil up and roll outward,
@@ -341,7 +342,7 @@ void main() {
     vec3 pe = o + d * tf;
     if (pe.x < 0.02 && !hits_ground) {
         float re = length(pe.yz) / RE;
-        acc += T * vec3(1.0, 0.62, 0.3) * exp(-re * re / 0.08) * mix(0.25, 0.08, p_sun.w);
+        acc += T * vec3(1.0, 0.62, 0.3) * exp(-re * re / 0.15) * mix(0.7, 0.3, p_sun.w);
     }
     acc *= pl.y;
     float a = (1.0 - T) * pl.y;
@@ -363,12 +364,12 @@ impl ShipModel {
         let mut b = Builder { pos: vec![], nrm: vec![], col: vec![], idx: vec![] };
         // alpha channel = specular strength
         // polished aluminium, and the white-painted radiator band
-        let sm_silver = [212, 215, 220, 230];
+        let sm_silver = [214, 216, 220, 200];
         let sm_dark = [226, 226, 228, 70];
-        let cm_foil = [230, 230, 236, 255];
+        let cm_foil = [236, 236, 240, 255];
         let heat = [96, 70, 50, 20];
         // niobium nozzle extension: matte blue-grey
-        let nozzle = [118, 132, 142, 35];
+        let nozzle = [150, 165, 176, 35];
         let quad = [205, 205, 210, 90];
         let segs = 48;
         // Service Module: silver with darker radiator band
@@ -392,10 +393,10 @@ impl ShipModel {
             let out = DVec3::new(a.cos(), 0.0, a.sin());
             let tan = DVec3::Y.cross(out);
             let c = out * (SM_RADIUS + 0.18) + DVec3::Y * 2.65;
-            b.cuboid(c, DVec3::new(0.18, 0.32, 0.22), [out, DVec3::Y, tan], quad);
+            b.cuboid(c, DVec3::new(0.22, 0.45, 0.3), [out, DVec3::Y, tan], quad);
             // thruster nozzles: up, down, and both sides
             for dir in [DVec3::Y, -DVec3::Y, tan, -tan] {
-                let nc = c + dir * (if dir.y.abs() > 0.5 { 0.38 } else { 0.28 });
+                let nc = c + dir * (if dir.y.abs() > 0.5 { 0.52 } else { 0.36 });
                 b.cuboid(nc, DVec3::new(0.06, 0.06, 0.06), [out, DVec3::Y, tan], [60, 60, 64, 60]);
             }
         }

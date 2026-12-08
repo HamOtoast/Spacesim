@@ -68,7 +68,7 @@ impl AtmoParams {
                 ozone: [2.73e-3, 1.881e-3, 0.28e-3],
                 clouds: true,
                 exposure: 0.25,
-                ..p(8.0, 1.2, 100.0, [6.9e-3, 13.558e-3, 26.5e-3], [10.0e-3; 3], [11.1e-3; 3], 0.8)
+                ..p(8.0, 1.2, 100.0, [6.9e-3, 13.558e-3, 26.5e-3], [22.0e-3; 3], [24.5e-3; 3], 0.8)
             },
             // suspended dust: butterscotch sky
             "Mars" => p(11.1, 11.1, 120.0, [0.25e-3, 0.6e-3, 1.4e-3], [36e-3, 26e-3, 17e-3], [40e-3, 34e-3, 30e-3], 0.76),
@@ -273,7 +273,7 @@ const WEATHER_H: usize = 512;
 /// Procedural weather (equirectangular, column 0 = 180° W):
 /// R: convective cloud coverage, G: cloud type (0 stratocumulus, 0.35 cumulus,
 /// 0.65 towering cumulus, 1 cumulonimbus), B: cirrus, A: frontal (altostratus) layer.
-fn weather_map() -> Vec<u8> {
+fn weather_map(land: Option<&space_physics::terrain::Terrain>) -> Vec<u8> {
     // storm centres in the mid-latitudes (deterministic)
     let storms: Vec<([f64; 3], f64, f64)> = (0..18)
         .map(|i| {
@@ -327,7 +327,9 @@ fn weather_map() -> Vec<u8> {
                             let n = big * 0.75 + cells * 0.35;
                             let mut cov = ((n + 0.5 - (1.0 - climate) * 0.85) * 1.7).clamp(0.0, 1.0);
                             // marine stratocumulus decks on the subtropical / polar oceans
-                            let deck = ((fbm(p.map(|v| v * 4.0), 4, 5) + 0.05) * 3.0).clamp(0.0, 1.0) * (subtrop * 0.8 + polar * 0.9 + midlat * 0.3);
+                            // (they form over cool sea, and burn off within ~100 km inland)
+                            let sea = land.map_or(1.0, |t| if t.water_depth(DVec3::new(p[0], p[1], p[2])) > 0.0 { 1.0 } else { 0.25 });
+                            let deck = ((fbm(p.map(|v| v * 4.0), 4, 5) + 0.05) * 3.0).clamp(0.0, 1.0) * (subtrop * 0.8 + polar * 0.9 + midlat * 0.3) * sea;
                             cov = cov.max(deck * 0.9);
                             // type: thunderstorms in the ITCZ and storm cores, trade cumulus,
                             // towering cumulus behind fronts, stratocumulus decks
@@ -559,7 +561,9 @@ float cloud_density(vec3 p, float fp) {
         float wl = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
         cell = mix(clamp(remap(n.r, wl - 1.0, 1.0, 0.0, 1.0), 0.0, 1.0), 0.5, fc);
     }
-    float spread = 0.32 * fc;
+    // from far away the 15 km cells' finer octaves are sub-pixel too: widen the spread
+    // so a stratocumulus deck becomes a soft textured sheet, not a binary mask with holes
+    float spread = 0.32 * fc + 0.3 * smoothstep(2.0, 8.0, fp);
     float far = 0.0;   // how much of the result is an area average
     // ~15 km cells: stratocumulus cells, cumulonimbus clusters
     vec4 nm = noise3(bf / 60.0 + vec3(3.0, 7.0, 1.0));
@@ -568,7 +572,7 @@ float cloud_density(vec3 p, float fp) {
     // ---- fair-weather (trade) cumulus: ~1 km cells lined up in streets along the wind
     float fw = smoothstep(0.12, 0.3, ty) * (1.0 - smoothstep(0.5, 0.68, ty));
     if (fw > 0.0) {
-        float fs = smoothstep(0.12, 0.8, fp);
+        float fs = smoothstep(0.35, 1.6, fp);
         float small = 0.5;
         if (fs < 1.0) {
             vec4 ns = noise3(bf / 7.0 + vec3(9.0, 4.0, 2.0 + atm_cl.x * 3e-6));
@@ -582,7 +586,7 @@ float cloud_density(vec3 p, float fp) {
         float roll = 0.5 + 0.5 * sin(across * 1.05 + 2.0 * nm.g);
         float st = noise3(vec3(along / 90.0, across / 14.0, 0.37)).r;
         float org = mix(0.5, roll * 0.55 + st * 0.6, 1.0 - smoothstep(0.6, 3.0, fp));
-        cell = mix(cell, small * 0.75 + org * 0.45 - 0.1, fw);
+        cell = mix(cell, small * 0.95 + org * 0.35 - 0.15, fw);
     }
     // between thunderstorm towers the shallow cumulus is scattered, not a sheet
     float cbw = smoothstep(0.68, 0.95, ty) * smoothstep(0.15, 0.5, cov);
@@ -599,8 +603,9 @@ float cloud_density(vec3 p, float fp) {
         // stratocumulus: closed cells ~15 km across, lumpy inside
         float x = mix(cluster * 0.45 + cell * 0.8, med * 0.55 + cell * 0.35 + 0.3, sc);
         // threshold rises with height: flat bases, rounded (cauliflower) domes
-        float thr = 0.98 - covs * 0.8 + mix(0.55 * hr * hr, 0.25 * hr, sc);
-        d = soft_ramp(x, thr, thr + 0.16, spread) * smoothstep(0.0, 0.05, hr);
+        float thr = 0.98 - covs * 0.8 + mix(0.55 * hr * hr, 0.25 * hr, sc) + 0.08 * fw;
+        // small cumulus have crisp edges: a narrow ramp
+        d = soft_ramp(x, thr, thr + mix(0.16, 0.07, fw), spread) * smoothstep(0.0, 0.05, hr);
         far = fc;
     }
     // ---- cumulonimbus: wide towers to the tropopause, flat anvils spreading far
@@ -609,14 +614,14 @@ float cloud_density(vec3 p, float fp) {
         float core = med * 0.65 + cluster * 0.55;
         float hn2 = (h - CL_BOT) / (CL_TOP - 0.8 - CL_BOT);
         // towers narrow a little with height; billowy flanks from the cell noise
-        float tt = 1.08 - 0.42 * cbw + 0.12 * hn2;
+        float tt = 1.0 - 0.45 * cbw + 0.12 * hn2;
         float tower = soft_ramp(core + 0.3 * (cell - 0.5), tt, tt + 0.1, spread * 0.5)
             * smoothstep(0.0, 0.03, hn2) * (1.0 - smoothstep(0.98, 1.0, hn2));
         // overshooting top: a dome above the anvil where the core is strongest
         float dome = soft_ramp(core, 1.12 - 0.1 * cbw, 1.2, spread * 0.3) * smoothstep(1.06, 0.98, hn2) * step(0.95, hn2);
         // anvil: a sheet in the top ~15 % of the column, much wider than the tower
         float an = smoothstep(0.8, 0.87, hn2) * (1.0 - smoothstep(0.95, 1.0, hn2));
-        float anvil = soft_ramp(core * 0.55 + cluster * 0.55 + cell * 0.1, 0.98 - 0.42 * cbw, 1.12 - 0.42 * cbw, spread * 0.3) * an * 0.55;
+        float anvil = soft_ramp(core * 0.55 + cluster * 0.55 + cell * 0.2, 0.98 - 0.42 * cbw, 1.3 - 0.42 * cbw, spread * 0.3) * an * 0.55;
         d = max(d, max(max(tower, dome) * cbw, anvil * cbw));
     }
     // ---- frontal layer (altostratus / nimbostratus): streaky sheets 2.5–7 km with
@@ -689,7 +694,10 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
     vec3 sky = vec3(0.32, 0.5, 0.95);
     for (int i = 0; i < CL_STEPS_MAX; i++) {
         if (float(i) >= nsteps) break;
-        float dt = max(t * gr, 0.02);
+        // (t - c0 + c0s): the series gr was sized for, also when the march starts at
+        // the camera (inside the cloud shell, c0 = 0); t alone would run out of steps
+        // short of clouds below a plane or a high-flying craft
+        float dt = max((t - c0 + c0s) * gr, 0.02);
         if (T < 0.02 || t > c0 + len) break;
         vec3 p = ro + rd * t;
         // a pixel's footprint stretches along the ray where it grazes the layer
@@ -716,7 +724,7 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
             vec3 amb = (sky * (0.3 + 0.7 * hn) + vec3(0.2) * (1.0 - hn) * 0.3) * day * E_SUN * 0.04 * exp(-od * 0.08)
                 // light bounced off the ground and the cloud field lights the bases grey, not black
                 + vec3(0.9, 0.9, 0.85) * day * E_SUN * 0.012 * (1.0 - hn);
-            vec3 S = (sunc * ms * powder * 2.4 + amb) * 1.6;
+            vec3 S = (sunc * ms * powder * 2.4 + amb) * 1.3;
             float tr = exp(-ext * dt);
             float w = T * (1.0 - tr);
             L += S * w;
@@ -913,7 +921,7 @@ void main() {
         vec3 n = normalize(p);
         float geo = dot(n, atm_sun.xyz);
         float day = smoothstep(-0.15, 0.35, geo) * atm_sun.w;
-        vec3 sky = atm_ray.rgb / max(atm_ray.b, 1e-6) * 0.07 * day + 0.002;
+        vec3 sky = atm_ray.rgb / max(atm_ray.b, 1e-6) * 0.2 * day + 0.002;
         vec3 gc = pow(vec3(0.06, 0.13, 0.195), vec3(2.2)) * (sun_trans(p) * 1.25 * max(geo, 0.0) + sky);
         col = tonemap(L + gc * T * GROUND_K);
         tr = 0.0;
@@ -940,7 +948,8 @@ varying highp vec2 v_ndc;
 void main() {
     vec2 lp = floor(gl_FragCoord.xy);
     vec2 px = lp * rs.z + rs2.zw + 0.5;
-    vec2 ndc = px / rs.xy * 2.0 - 1.0;
+    vec2 sj = vec2(fract(rs.w * 7.31 + 0.13), fract(rs.w * 3.77 + 0.71)) - 0.5;
+    vec2 ndc = (px + sj) / rs.xy * 2.0 - 1.0;
     vec3 rd = normalize(view_f.xyz + view_r.xyz * ndc.x * view_f.w * view_r.w + view_u.xyz * ndc.y * view_f.w);
     vec3 ro = atm_cam.xyz;
     vec2 g = sphere_hit(ro, rd, atm_a.x);
@@ -1138,7 +1147,8 @@ pub fn fs_header() -> String {
 }
 
 impl Atmospheres {
-    pub fn new() -> Self {
+    /// `land`: Earth's terrain, to keep marine cloud decks over the sea.
+    pub fn new(land: Option<&space_physics::terrain::Terrain>) -> Self {
         let ctx = unsafe { get_internal_gl() }.quad_context;
         let mut uniforms = vec![UniformDesc::new("rect", UniformType::Float4)];
         uniforms.extend(uniform_descs());
@@ -1184,7 +1194,7 @@ impl Atmospheres {
         let t0 = std::time::Instant::now();
         let (noise, weather) = std::thread::scope(|s| {
             let n = s.spawn(cloud_noise);
-            let w = weather_map();
+            let w = weather_map(land);
             (n.join().unwrap(), w)
         });
         if std::env::var("VIEWER_DEBUG").is_ok() {

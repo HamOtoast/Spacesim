@@ -477,7 +477,7 @@ void main() {
     float d2 = (tri(v_detail, tw, 32.0) - 0.5) * k2;
     float d3 = (tri(v_detail, tw, 4.0) - 0.5) * k3;
     float d4 = k4 > 0.0 ? (tri(v_detail, tw, 0.5) - 0.5) * k4 : 0.0;
-    float dsum = max((d1 * 0.5 + d2 * 0.6 + d3 * 0.55 + d4 * 0.5) * land, -0.45);
+    float dsum = max((d1 * 0.5 + d2 * 0.6 + d3 * 0.55 + d4 * 0.5) * land, -0.3);
     albedo *= 1.0 + dsum;
     // Up close the imagery (hundreds of metres per pixel) is one flat colour, so
     // the ground's look comes from procedural cover: darker, greener patches of
@@ -490,9 +490,9 @@ void main() {
         float p2 = tri(v_detail + 700.0, tw, 16.0);
         float scrub = smoothstep(0.42, 0.62, p1 * 0.65 + p2 * 0.45 - 0.1 + 0.25 * green);
         // dry scrub is grey-brown, green only where the imagery says it is green
-        vec3 plant = albedo * mix(vec3(0.78, 0.76, 0.68), vec3(0.62, 0.8, 0.55), green);
+        vec3 plant = albedo * mix(vec3(0.95, 0.9, 0.78), vec3(0.75, 0.92, 0.62), green);
         // bare soil and dry grass: straw to reddish tan
-        vec3 soil = albedo * vec3(1.22, 1.1, 0.9);
+        vec3 soil = albedo * vec3(1.35, 1.18, 0.92);
         albedo = mix(albedo, mix(soil, plant, scrub), k0 * 0.85);
         // micro relief: height from the same noise, its slope bends the normal
         vec3 nb = normalize(v_nbf);
@@ -517,8 +517,11 @@ void main() {
     float lum = dot(albedo, vec3(0.3, 0.55, 0.15));
     // pink-red (high R, low G) is pulled hardest; bright desert is toned down a little
     float pink = clamp((albedo.r - albedo.g) * 4.0 - (albedo.g - albedo.b) * 2.0, 0.0, 1.0);
-    albedo = mix(albedo, vec3(lum) * vec3(1.06, 1.0, 0.9), (0.2 + 0.25 * pink) * land);
-    albedo *= 1.0 - 0.18 * smoothstep(0.3, 0.6, lum) * land;
+    // bright desert in the mosaic reads ochre and ~1.8x too bright next to photos:
+    // compress high albedo and its saturation
+    float bright = smoothstep(0.28, 0.6, lum);
+    albedo = mix(albedo, vec3(lum) * vec3(1.06, 1.0, 0.9), (0.2 + 0.25 * pink + 0.3 * bright) * land);
+    albedo *= 1.0 - 0.36 * bright * land;
     float water = 0.0;
     if (flags.y > 0.5) {
         // open sea: deep water drawn here (the imagery only has the shallows)
@@ -544,11 +547,14 @@ void main() {
         if (length(cross(ro, rd)) > atm_a.x - atm_mext.w) discard;
         vec3 p = ro + rd * dk;
         vec3 sunc = sun_trans(p) * 1.25;
-        if (atm_oz.w > 0.5) sunc *= cloud_shadow(p, dk * atm_cl.y);
+        float cs = atm_oz.w > 0.5 ? cloud_shadow(p, dk * atm_cl.y) : 1.0;
+        sunc *= cs;
         sunc *= ship_shadow(v_world, l);
         float lambert = max(dot(n, l), 0.0) * (1.0 + dsum * 0.8);
         float day = smoothstep(-0.15, 0.35, geo) * sun_dir.w;
-        vec3 sky = atm_ray.rgb / max(atm_ray.b, 1e-6) * 0.07 * day + 0.002;
+        // skylight: ~15-20 % of the light on a sunlit surface (shadows ~0.45x in a photo);
+        // under a cloud, the cloud's own bright underside lights the ground grey-white
+        vec3 sky = atm_ray.rgb / max(atm_ray.b, 1e-6) * 0.2 * day + vec3(0.3, 0.31, 0.33) * (1.0 - cs) * day + 0.002;
         c = albedo * (sunc * lambert + sky * (0.6 + 0.4 * max(dot(n, up), 0.0))) + sunc * glint;
         render_ray(ro, rd, dk, ign(gl_FragCoord.xy), L, T);
     } else {
