@@ -668,7 +668,10 @@ void scatter(vec3 ro, vec3 rd, float ta, float tb, out vec3 L, out vec3 T) {
         vec3 sr = atm_ray.rgb * dr;
         vec3 sm = atm_mie.rgb * dm;
         vec3 st = sun_trans(p);
-        vec3 S = E_SUN * (st * (sr * pr + sm * pm) + (sr + sm) * (st * 0.03 + 0.0015 * atm_sun.w * max(dot(normalize(p), atm_sun.xyz) + 0.2, 0.0)));
+        // (+ an isotropic share for the aerosol: multiple scattering in haze spreads
+        // light to all angles, so distant land fades into a bright veil sideways to
+        // the sun too, not only in the forward lobe)
+        vec3 S = E_SUN * (st * (sr * pr + sm * (pm + 0.05)) + (sr + sm) * (st * 0.03 + 0.0015 * atm_sun.w * max(dot(normalize(p), atm_sun.xyz) + 0.2, 0.0)));
         vec3 tr = exp(-ext * dt);
         L += T * (S - S * tr) / max(ext, vec3(1e-8));
         T *= tr;
@@ -1229,7 +1232,7 @@ void render_ray(vec3 ro, vec3 rd, float tmax, float jitter, out vec3 L, out vec3
 // ground albedo (imagery, display-referred) -> radiance on the tone curve's scale
 // (~E_SUN / pi: a Lambertian ground under the same sun as the haze in front of it;
 // at 4 the land drowned in haze from an airliner's height and looked dark from the ground)
-#define GROUND_K 5.5
+#define GROUND_K 6.4
 // linear radiance -> display, like a camera: a filmic curve (ACES fit: a toe
 // that keeps dark ocean dark, a shoulder that rolls bright cloud off instead of
 // clipping), then the sRGB-like gamma that lifts midtones and shadows
@@ -1301,7 +1304,7 @@ void main() {
     }
     float tmax = ground ? max(g.x, 0.0) : 1e9;
     vec3 L, T;
-    render_ray(ro, rd, tmax, ign(gl_FragCoord.xy), L, T);
+    render_ray(ro, rd, tmax, hash12(gl_FragCoord.xy), L, T);
     vec3 col = tonemap(L);
     float tr = dot(T, vec3(0.333));
     if (fill) {
@@ -1313,7 +1316,7 @@ void main() {
         // sea, or (over land, from the climate map) a dry-grass tone, so the
         // slivers this shows through between terrain patches do not read as lines
         float landf = CL_KIND < 0.5 ? climate_at((atm_body * vec4(p, 0.0)).xyz).a : 0.0;
-        vec3 gcol = mix(vec3(0.052, 0.113, 0.169), vec3(0.36, 0.32, 0.2), landf);
+        vec3 gcol = mix(vec3(0.044, 0.095, 0.142), vec3(0.36, 0.32, 0.2), landf);
         vec3 gc = pow(gcol, vec3(2.2)) * (sun_trans(p) * 1.25 * max(geo, 0.0) + sky);
         col = tonemap(L + gc * T * GROUND_K);
         tr = 0.0;
@@ -1324,7 +1327,7 @@ void main() {
         float disc = smoothstep(cos(atm_cl.z * 1.25), cos(atm_cl.z * 0.85), nu);
         col += (1.0 - exp(-T * disc * atm_sun.w * 60.0)) * (1.0 - tr * 0.5);
     }
-    col += (ign(gl_FragCoord.yx) - 0.5) / 255.0;
+    col += (hash12(gl_FragCoord.yx + 17.0) - 0.5) / 255.0;
     gl_FragColor = vec4(col, tr);
 }"#;
 

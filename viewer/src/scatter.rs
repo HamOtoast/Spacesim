@@ -499,7 +499,7 @@ impl Scatter {
         let amb_lum = (ambient.x + ambient.y + ambient.z) as f64;
         let dark = (sun_lum / (sun_lum + amb_lum + 1e-6)) as f32 * 0.85;
         let (filmic, scale) = match exposure {
-            Some(e) => (1.0, e * 5.5),
+            Some(e) => (1.0, e * 6.4),
             None => (0.0, 1.0),
         };
         let gl = unsafe { get_internal_gl() };

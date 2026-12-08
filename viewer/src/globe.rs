@@ -534,7 +534,7 @@ void main() {
     float water = 0.0;
     if (flags.y > 0.5) {
         // open sea: deep water drawn here (the imagery only has the shallows)
-        vec3 deep = vec3(0.052, 0.113, 0.169);
+        vec3 deep = vec3(0.044, 0.095, 0.142);
         albedo = mix(albedo, deep, smoothstep(40.0, 160.0, depth));
         water = smoothstep(-1.0, 3.0, depth);
     }
@@ -577,7 +577,7 @@ void main() {
         // under a cloud, the cloud's own bright underside lights the ground grey-white
         vec3 sky = atm_ray.rgb / max(atm_ray.b, 1e-6) * 0.2 * day + vec3(0.24, 0.25, 0.28) * (1.0 - cs) * day + 0.002;
         c = albedo * (sunc * lambert + sky * (0.6 + 0.4 * max(dot(n, up), 0.0))) + sunc * glint;
-        render_ray(ro, rd, dk, ign(gl_FragCoord.xy), L, T);
+        render_ray(ro, rd, dk, hash12(gl_FragCoord.xy), L, T);
     } else {
         float term = smoothstep(-0.01, 0.01, geo);
         float lambert = max(dot(n, l), 0.0) * term * sun_dir.w * (1.0 + dsum * 0.8) * ship_shadow(v_world, l);
@@ -593,7 +593,7 @@ void main() {
     }
     // ground and air through the same tone curve, so bright desert under blue
     // haze rolls off together instead of clipping red and turning pink
-    if (flags.z > 0.5) c = tonemap(c * T * GROUND_K + L) + (ign(gl_FragCoord.yx) - 0.5) / 255.0;
+    if (flags.z > 0.5) c = tonemap(c * T * GROUND_K + L) + (hash12(gl_FragCoord.yx + 17.0) - 0.5) / 255.0;
     else c = pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
     gl_FragColor = vec4(c, 1.0);
 }"#;
