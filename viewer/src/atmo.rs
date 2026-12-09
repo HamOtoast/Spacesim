@@ -1734,8 +1734,8 @@ void main() {
                 if (h.a >= 0.0) {
                     if (n > 0.0) {
                         // variance clipping: keep history within what the fresh samples allow
-                        vec4 lo = min(blur, up) - sd * 1.5 - vec4(vec3(0.01), 0.02);
-                        vec4 hi = max(blur, up) + sd * 1.5 + vec4(vec3(0.01), 0.02);
+                        vec4 lo = min(blur, up) - sd * 2.5 - vec4(vec3(0.01), 0.02);
+                        vec4 hi = max(blur, up) + sd * 2.5 + vec4(vec3(0.01), 0.02);
                         h = clamp(h, lo, hi);
                     }
                     // (non-fresh pixels lean a little on the smooth upsample too, so a
@@ -2099,7 +2099,7 @@ impl Atmospheres {
             if h.body == id.0 && jump < 30.0 && dt < 600.0 {
                 // (0.12 when steady: ~8 jittered frames averaged per pixel, as production
                 // volumetric clouds do; at 0.3 the march's per-pixel grain stayed visible)
-                weight = if dt > 20.0 { 0.8 } else if dt > 2.0 { 0.5 } else if jump > 0.5 { 0.25 } else { 0.12 };
+                weight = if dt > 20.0 { 0.8 } else if dt > 2.0 { 0.5 } else if jump > 0.5 { 0.25 } else { 0.08 };
                 pcam = [h.cam[0], h.cam[1], h.cam[2], 1.0];
                 (pf, pr, pu) = (h.f, h.r, h.u);
             }
