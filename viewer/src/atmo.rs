@@ -1148,7 +1148,10 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
                 vec3 hm_ = atm_mie.rgb * exp(-hh / atm_a.w);
                 vec3 hext = hr_ + atm_mext.rgb * exp(-hh / atm_a.w);
                 vec3 lsat = sunc * (hr_ * phase_r(nu) + hm_ * (phase_hg(nu, atm_ray.w) + 0.08) + (hr_ + hm_) * 0.015) / max(hext, vec3(1e-6));
-                vec3 th = exp(-hext * max(t - c0, 0.0));
+                // (x2.5 from below: in a real view along the cloud layer, the boundary-layer haze
+                // under and among the clouds is far thicker than the clean air the profile
+                // gives at their height; distant bases melt into the bright horizon haze)
+                vec3 th = exp(-hext * max(t - c0, 0.0) * (above ? 1.0 : 2.5));
                 lc = lc * th + lsat * (1.0 - th);
             }
             L += lc * w;
