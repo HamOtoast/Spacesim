@@ -1286,7 +1286,9 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     float fib = f0 * 0.45 + f1 * 0.35 + f2 * 0.2;
     // where it's sparse: separate wisps; where it's widespread: a veil with threads in it
     float cover = c * (0.55 + 0.9 * big.r) - 0.15;
-    float wisps = soft_ramp(big.g * 0.3 + fib * 0.8 + 0.26, 1.0 - cover * 0.6, 1.3 - cover * 0.6, 0.12 + 0.1 * lod1);
+    // (+0.1: the sharper ridges spread fib wider, and its upper tail is where the
+    // threshold sits: at +0.26 the wisps merged into a grey veil over a whole ocean)
+    float wisps = soft_ramp(big.g * 0.3 + fib * 0.8 + 0.1, 1.0 - cover * 0.6, 1.3 - cover * 0.6, 0.12 + 0.1 * lod1);
     float veil = smoothstep(0.6, 1.0, cover) * (0.06 + 0.12 * fib);
     // (contrast between filaments: at fib^2 the veil came out flat to +-2 from orbit)
     float d = max(wisps * (0.03 + 1.8 * fib * fib * fib), veil * (0.5 + 1.6 * f0 * f0));
@@ -1298,7 +1300,7 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     if (ccp > 0.0 && fp < 1.0) {
         float rip = 0.5 + 0.5 * sin(v * 6.0 + 3.0 * wp.r);
         float cc = noise3(vec3(u / 0.9, v / 0.6, 9.0)).g * 0.6 + rip * 0.4;
-        d = max(d, ccp * smoothstep(0.55, 0.75, cc) * 0.5 * (1.0 - smoothstep(0.3, 1.0, fp)));
+        d = max(d, ccp * smoothstep(0.62, 0.8, cc) * 0.5 * (1.0 - smoothstep(0.3, 1.0, fp)));
     }
     // a cyclone's canopy: thick, but striated by the outflow and lumpy over the towers
     float bumps = noise3(vec3(u / 18.0, v / 18.0, 6.1)).r;
