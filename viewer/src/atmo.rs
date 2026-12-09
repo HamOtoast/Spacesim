@@ -810,7 +810,10 @@ vec4 weather_at(vec3 bf) {
             * (0.2 + 0.8 * pow(0.5 + 0.5 * cos(40.0 * so + 6.0 * nz.a), 2.0));
         // (the canopy is the part above 1: added to a shield below 1, the outflow never got there)
         float can = max(max(1.0 - smoothstep(3.0, 6.5 + 2.0 * nz.b, x), band * 0.7), 0.45 * outf) * k * (1.0 - eye);
-        w.b = max(max(w.b, ci) + can, can > 0.001 ? 1.0 + can : 0.0);
+        // (ramped in: switching straight to 1 + can turned the ordinary cirrus fully on at
+        // the outflow's edge, a hard circle around the storm)
+        float cb = max(w.b, ci);
+        w.b = max(cb + can, mix(cb, 1.0 + can, smoothstep(0.0, 0.2, can)));
         // (+ a stratiform base between the bands: a clear moat made the storm a donut)
         w.a = max(w.a, cdo * 0.85 * k + band * 0.8 * k + 0.35 * k * (1.0 - smoothstep(4.0, 12.0, x)));
         // the eye: clear (only low cloud debris), down to the sea
