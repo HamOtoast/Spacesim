@@ -1270,7 +1270,7 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
                     // distant bases drew straight dark streaks along the horizon
                     * (1.0 + 2.0 * smoothstep(15.0, 70.0, t) * float(!above));
             // (sunlit tops of real cumulus sit at the white point: 245-255 in a photo)
-            vec3 S = sunc * ms * powder * (above ? 14.0 : 8.0) + amb;   // (from above x14: tops never reached the clip, 0% at 250+ vs 0.5-3% in photos)
+            vec3 S = sunc * ms * powder * (above ? 12.0 : 8.0) + amb;   // (from above x12: at 8 the tops never reached the clip; 14 clipped 5% at 30 km)
             float tr = exp(-ext * dt);
             float w = T * (1.0 - tr);
             // aerial perspective between where the ray entered the cloud layer and this
