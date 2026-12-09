@@ -917,6 +917,14 @@ float cloud_density(vec3 p, float fp) {
     float topk = ty < 0.35 ? mix(2.2, 3.4, ty / 0.35) : mix(3.4, CL_TOP - 0.4, smoothstep(0.35, 1.0, ty));
     // towers grow out of the strongest clusters
     float top = CL_BOT + (topk - CL_BOT) * mix(1.0, 0.45 + 0.75 * cluster, smoothstep(0.3, 0.6, ty));
+    // real cumulus fields are not one height: most cells stop at 1-3 km, but where
+    // mesoscale lift is strongest some grow into congestus (4-7 km) and a few punch
+    // up to 9-10 km (~30 000 ft). Growth comes from the same noise that clumps the
+    // field, so the tall ones rise out of the big clusters. Stratocumulus stays flat.
+    float conv = smoothstep(0.08, 0.4, ty) * smoothstep(0.08, 0.3, cov);
+    float grow = smoothstep(0.42, 0.82, med * 0.45 + cluster * 0.55 + 0.35 * (cell - 0.5));
+    float gtop = mix(4.0, CL_TOP - 1.3, grow * grow);
+    top = max(top, mix(top, gtop, grow * conv));
     // cloud bases vary a few hundred metres from cloud to cloud and cluster to
     // cluster (moisture and lift differ): at one exact height, distant bases merged
     // into a single ruler-straight dark line along the horizon
@@ -930,7 +938,7 @@ float cloud_density(vec3 p, float fp) {
         // threshold rises with height: flat bases, rounded (cauliflower) domes
         float near = 1.0 - smoothstep(0.06, 0.4, fp);
         // (- 0.08 near: the deep erosion up close eats volume the far LOD keeps)
-        float thr = 0.98 - covs * 0.8 + mix(0.55 * hr * hr, 0.25 * hr, sc) + 0.08 * fw - 0.08 * near;
+        float thr = 0.98 - covs * 0.8 + mix(0.55 * hr * hr * (1.0 - 0.45 * grow * conv), 0.25 * hr, sc) + 0.08 * fw - 0.08 * near;
         // small cumulus have crisp edges: a narrow ramp
         // resolved up close the body ramps in gently (a density gradient from rim
         // to core), so the detail noise below can carve whole cauliflower lobes
@@ -1027,7 +1035,10 @@ float light_od(vec3 p, float fp) {
         stp *= 1.8;
     }
     cl_thin = 1.0;
-    return od * SIGMA;
+    // (x1.5: the light path through a cumulus is denser than the view's smoothed
+    // density; at x1 the flanks facing away from the sun stayed nearly as white as
+    // the sunlit tops seen from above)
+    return od * SIGMA * 1.5;
 }
 
 // raymarch the cloud layer between c0 and c1: rgb luminance, a transmittance
