@@ -860,7 +860,7 @@ float tc_outflow(vec3 bf) {
         float sn = noise3(vec3(so * 1.6 + 0.5 * nz.a, log(max(x, 1.0)) * 0.12, float(i) * 1.7)).g;
         // (the top ~25% of the noise, stretched ~13:1 along the spiral: a ridge at 0.47, the
         // channel's median, was dense almost everywhere with speckled dark gaps)
-        float st = 0.1 + 2.6 * smoothstep(0.5, 0.75, sn);
+        float st = 0.1 + 2.3 * smoothstep(0.45, 0.8, sn);   // (0.5-0.75: the steep ramp turned the fine octaves into grain)
         // (out past the rain bands, which reach ~8 rm: inside them it was hidden under the deck)
         // (out to ~25-35 rm, ~1000 km, thinning with distance: ending at ~12 rm it only
         // whitened the outer band and left the open sea around the storm untouched)
