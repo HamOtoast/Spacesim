@@ -808,7 +808,9 @@ vec4 weather_at(vec3 bf) {
         // lifting the sea beside the storm a little; without it the storm ended at its bands)
         float outf = smoothstep(2.5, 4.5, x) * (1.0 - smoothstep(5.0, 8.0 + 3.0 * nz.r, x))
             * (0.2 + 0.8 * pow(0.5 + 0.5 * cos(40.0 * so + 6.0 * nz.a), 2.0));
-        w.b = max(w.b, ci) + max(max(1.0 - smoothstep(3.0, 6.5 + 2.0 * nz.b, x), band * 0.7), 0.3 * outf) * k * (1.0 - eye);
+        // (the canopy is the part above 1: added to a shield below 1, the outflow never got there)
+        float can = max(max(1.0 - smoothstep(3.0, 6.5 + 2.0 * nz.b, x), band * 0.7), 0.45 * outf) * k * (1.0 - eye);
+        w.b = max(max(w.b, ci) + can, can > 0.001 ? 1.0 + can : 0.0);
         // (+ a stratiform base between the bands: a clear moat made the storm a donut)
         w.a = max(w.a, cdo * 0.85 * k + band * 0.8 * k + 0.35 * k * (1.0 - smoothstep(4.0, 12.0, x)));
         // the eye: clear (only low cloud debris), down to the sea
@@ -1303,7 +1305,7 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     float cover = c * (0.55 + 0.9 * big.r) - 0.15;
     float wisps = soft_ramp(big.g * 0.3 + fib * 0.8, 1.0 - cover * 0.6, 1.3 - cover * 0.6, 0.12 + 0.1 * lod1);
     // (x0.6: a frontal band came out a +90 fog wedge over the sea; real ones are +15-30)
-    float veil = smoothstep(0.6, 1.0, cover) * (0.036 + 0.072 * fib);
+    float veil = smoothstep(0.6, 1.0, cover) * (0.06 + 0.12 * fib);
     // (contrast between filaments: at fib^2 the veil came out flat to +-2 from orbit)
     float d = max(wisps * (0.03 + 0.55 * fib * fib * fib), veil * (0.4 + 1.2 * f0 * f0));
     // break the strands up along their length (patches 50-100 km): unbroken they ran
@@ -1315,7 +1317,9 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     // spread tipped the wisps into a grey sheet over a whole ocean.)
     // (~4 km apart, ~1.5 km wide: a 1 km ridge faded to its mean at orbital pixel sizes)
     float sr = mix(ridge(noise3(vec3(uw / 140.0, vw / 30.0, 2.7)).g), 0.43, smoothstep(2.0, 5.0, fp));
-    d *= 0.3 + 1.6 * sr;
+    // (most of the ice in the threads, little between: at 0.3 + 1.6 sr on a faint veil
+    // the threads were +-3 grey levels, invisible)
+    d *= 0.15 + 2.6 * sr * sr;
     // cirrocumulus: patches of tiny rippled cells
     // (patches ~100 km, in ~10% of the cirrus: from big.b, a 10-km Worley, they sat
     // everywhere, and their 100-m cells, far below a pixel from orbit, averaged into a
