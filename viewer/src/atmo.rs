@@ -844,14 +844,17 @@ float tc_outflow(vec3 bf) {
         float rot = th * spin + atm_cl.x * 2e-5;
         x *= 1.0 / (1.0 + 0.3 * cos(th - 1.3 + float(i)));
         vec4 nz = noise3(bf / 60.0 + vec3(float(i) * 7.0, 0.0, atm_cl.x * 1e-5));
-        // (~12 km breaks: at bf / 14 its 3.5 km cells speckled the sheet from orbit)
-        vec4 nf = noise3(bf / 50.0 + vec3(float(i) * 3.0, 1.0, 0.0));
+        // (~50 km breaks: at bf / 14 and bf / 50 the cells speckled the sheet from orbit)
+        vec4 nf = noise3(bf / 200.0 + vec3(float(i) * 3.0, 1.0, 0.0));
         float so = -rot + 1.2 * log(max(x, 1.0));
         // streaks ~15-30 km apart, broken along their length; the outer edge wanders
         // (irregular fibres: a ridged noise across the spiral, stretched along it; a pure
         // cosine drew evenly spaced zebra stripes)
         // (one octave, coarse: a finer second one aliased into speckle from orbit)
-        float st = ridge(noise3(vec3(so * 3.0 + 2.0 * nz.a, log(max(x, 1.0)) * 1.2, float(i) * 1.7)).g) * 1.8;
+        // (broad, soft fibres over a thin veil: at so * 3 on the 8-cell channel the ridges were
+        // 1-2 px wide from 400 km and broke into speckle)
+        float sn = noise3(vec3(so * 0.8 + 0.6 * nz.a, log(max(x, 1.0)) * 0.35, float(i) * 1.7)).r;
+        float st = 0.35 + 1.1 * smoothstep(0.2, 0.45, sn);
         // (out past the rain bands, which reach ~8 rm: inside them it was hidden under the deck)
         float ring = smoothstep(3.0, 6.0, x) * (1.0 - smoothstep(9.0, 15.0 + 8.0 * nz.r + 4.0 * (nf.b - 0.47), x));
         o = max(o, ring * st * smoothstep(0.25, 0.6, nf.r + 0.2) * tc.w);
