@@ -1343,7 +1343,7 @@ vec4 altocumulus(vec3 ro, vec3 rd, float t) {
     // (G, a Worley fBm, median 0.47 +- 0.15: the Perlin-Worley R channel's median is
     // 0.25 and it almost never passed 0.5, so the layer never formed anywhere)
     vec4 pn = noise3(vec3(u / 600.0, v / 450.0, 7.0 + tm * 3e-5));
-    float amt = clamp(w.a * 1.3 + 0.2 * w.g * w.r + 0.2, 0.0, 1.0) * smoothstep(0.5, 0.65, pn.g + 0.25 * w.a);
+    float amt = clamp(w.a * 1.3 + 0.2 * w.g * w.r + 0.2, 0.0, 1.0) * smoothstep(0.6, 0.72, pn.g + 0.25 * w.a);
     if (amt < 0.02) return vec4(0.0);
     float fp = t * atm_cl.y;
     // cells ~1-2 km, in rows across the wind where the shear is right
@@ -1351,12 +1351,14 @@ vec4 altocumulus(vec3 ro, vec3 rd, float t) {
     vec4 wp = noise3(vec3(u / 25.0, v / 25.0, 2.0));
     float uw = u + (wp.r - 0.5) * 8.0, vw = v + (wp.g - 0.5) * 8.0;
     float lod = smoothstep(0.15, 1.2, fp);
-    float cell = 0.5;
+    float cell = 0.4;
     if (lod < 1.0) {
         float n1 = noise3(vec3(uw / 4.0, vw / 4.0, 4.0 + tm * 1e-4)).g;   // ~0.5 km cells
         float n2 = noise3(vec3(uw / 1.5, vw / 1.5, 1.0)).b;
         float rip = 0.5 + 0.5 * sin(uw * 3.2 + 2.5 * wp.b);
-        cell = mix(mix(n1 * 0.75 + n2 * 0.25, n1 * 0.45 + rip * 0.45 + n2 * 0.1, rows), 0.5, lod);
+        // (far off, unresolved: 0.4, under the cells' median 0.47, so the sheet averages
+        // to its sparse coverage; at 0.5 it drew a milky veil over half of every orbit view)
+        cell = mix(mix(n1 * 0.75 + n2 * 0.25, n1 * 0.45 + rip * 0.45 + n2 * 0.1, rows), 0.4, lod);
     }
     // (cell noise rarely passes 0.7: at 1.0 - amt * 0.55 the sheet never showed in any view)
     float d = soft_ramp(cell, 0.64 - amt * 0.3, 0.84 - amt * 0.3, 0.22 * lod);
