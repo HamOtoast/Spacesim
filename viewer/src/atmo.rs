@@ -513,10 +513,18 @@ fn weather_map(land: Option<&space_physics::terrain::Terrain>) -> Vec<u8> {
                                 + storm * storm * 0.6)
                                 .clamp(0.0, 1.0);
                             // cirrus: streaks along the jet streams and anvil debris over the ITCZ
-                            let streak = fbm([p[0] * 2.5, p[1] * 2.5, p[2] * 14.0], 4, 4);
+                            // (meandering: the jet wanders north and south by a few degrees; on
+                            // straight zonal noise the streaks' edges ran ruler-straight)
+                            let wz = fbm(p.map(|v| v * 2.2), 3, 9) * 0.06;
+                            let streak = fbm([p[0] * 2.5, p[1] * 2.5, (p[2] + wz) * 14.0], 4, 4);
                             // (+ 0.4: cirrus covers ~20-30 % of the globe outside the jets too, in patches)
                             let jets = g(42.0, 10.0) + itcz * 0.6 + storm * 0.5 + 0.4;
-                            let ci = ((streak + 0.2) * 2.0 * jets).clamp(0.0, 1.0);
+                            // (a soft ramp: x2 and clamped, the streaks were flat-topped plateaus
+                            // with hard edges, a +90 fog wedge from orbit)
+                            let ci = {
+                                let v = ((streak + 0.2) * 1.6 * jets).clamp(0.0, 1.0);
+                                v * v * (3.0 - 2.0 * v)
+                            };
                             let o = x * 4;
                             row[o] = (cov * 255.0) as u8;
                             row[o + 1] = (ty * 255.0) as u8;
