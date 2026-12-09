@@ -732,11 +732,66 @@ vec4 climate_at(vec3 g) {
     return texture2D(wterr, vec2(fract(lon / (2.0 * PI) + 0.5), 0.5 - lat / PI));
 }
 
-vec4 weather_at(vec3 bf) {
+vec4 weather_map_at(vec3 bf) {
     vec3 n = normalize(bf);
     float lat = asin(clamp(n.z, -1.0, 1.0));
     float lon = atan(n.y, n.x);
     return texture2D(weather, vec2(fract(lon / (2.0 * PI) + 0.5), 0.5 - lat / PI));
+}
+
+// Tropical cyclones (hurricanes / typhoons / cyclones), drawn analytically: the
+// weather map's ~40 km texels are far too coarse for an eye. January: the southern
+// hemisphere's season. xy: lat, lon [deg]; z: eyewall radius [km]; w: intensity.
+vec4 tc_def(int i) {
+    if (i == 0) return vec4(-19.0, 54.0, 32.0, 1.0);    // Mascarene basin, east of Madagascar
+    if (i == 1) return vec4(-14.5, 117.0, 24.0, 0.85);  // off north-west Australia
+    return vec4(-16.5, 173.0, 40.0, 0.7);               // near Fiji
+}
+// weather (R cover, G type, B cirrus, A stratiform/front) with the cyclones in it
+vec4 weather_at(vec3 bf) {
+    vec4 w = weather_map_at(bf);
+    vec3 n = normalize(bf);
+    float re = atm_a.x;
+    for (int i = 0; i < 3; i++) {
+        vec4 tc = tc_def(i);
+        float la = radians(tc.x), lo = radians(tc.y);
+        vec3 c = vec3(cos(la) * cos(lo), cos(la) * sin(lo), sin(la));
+        float cd = dot(n, c);
+        if (cd < 0.99) continue;   // > ~900 km away
+        float d = acos(clamp(cd, -1.0, 1.0)) * re;
+        float rm = tc.z;
+        float x = d / rm;
+        vec3 e1 = normalize(cross(vec3(0.0, 0.0, 1.0), c));
+        vec3 e2 = cross(c, e1);
+        float th = atan(dot(n, e2), dot(n, e1));
+        // southern hemisphere: clockwise seen from above; the bands turn slowly
+        float spin = tc.x < 0.0 ? -1.0 : 1.0;
+        float rot = th * spin + atm_cl.x * 2e-5;
+        // log-spiral rain bands wound inward to the eyewall, broken up by noise
+        float s = rot + 2.4 * log(max(x, 0.6));
+        vec4 nz = noise3(bf / 60.0 + vec3(float(i) * 7.0, 0.0, atm_cl.x * 1e-5));
+        float band = pow(0.5 + 0.5 * cos(3.0 * s + 2.0 * (nz.r - 0.5)), 2.5);
+        band *= smoothstep(1.3, 2.5, x) * (1.0 - smoothstep(9.0, 20.0, x)) * (0.6 + 0.6 * nz.g);
+        // eyewall: a ring of the deepest towers; central dense overcast inside ~4 rm
+        float wall = exp(-pow((x - 1.0) / 0.38, 2.0));
+        float cdo = 1.0 - smoothstep(2.0, 4.5 + 1.5 * nz.b, x);
+        float eye = 1.0 - smoothstep(0.45, 0.8, x);
+        float k = tc.w;
+        float cov = max(max(wall, cdo * 0.97), band * 0.95) * k;
+        // cirrus outflow: a wide shield, frayed into streaks curling the other way
+        float so = -rot + 1.2 * log(max(x, 1.0));
+        float streak = 0.5 + 0.5 * cos(5.0 * so + 3.0 * nz.a);
+        float shield = (1.0 - smoothstep(4.0, 9.0 + 4.0 * nz.r, x)) + streak * (1.0 - smoothstep(8.0, 16.0, x)) * smoothstep(3.0, 6.0, x) * 0.7;
+        float ci = clamp(shield, 0.0, 1.0) * k;
+        float wt = clamp(max(cov, ci), 0.0, 1.0);
+        w.r = max(w.r * (1.0 - 0.5 * wt), cov);
+        w.g = mix(w.g, 0.97, clamp(max(wall, max(cdo, band)) * k, 0.0, 1.0));
+        w.b = max(w.b, ci);
+        w.a = max(w.a, cdo * 0.85 * k + band * 0.35 * k);
+        // the eye: clear (only low cloud debris), down to the sea
+        w *= vec4(1.0 - 0.92 * eye, 1.0, 1.0 - eye, 1.0 - eye);
+    }
+    return w;
 }
 
 // Expected value of clamp((x - e0) / (e1 - e0)) when x is spread uniformly over ±spread:
