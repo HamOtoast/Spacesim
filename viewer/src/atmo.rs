@@ -1256,7 +1256,7 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     // (plus a 300-km meander: unwarped, the long strands ran ruler-straight across a whole view)
     vec4 mw = noise3(vec3(u / 300.0, v / 300.0, 1.9));
     float uw = u + (wp.r - 0.5) * 30.0;
-    float vw = v + (wp.g - 0.5) * 12.0 + (mw.r - 0.5) * 90.0;
+    float vw = v + (wp.g - 0.5) * 20.0 + (mw.r - 0.5) * 160.0;
     // the hook: each streak bends across the wind toward its head
     vw += 6.0 * (wp.a - 0.5) * (wp.r - 0.5) * 4.0;
     // fibres on three scales, strongly stretched along the wind and ridged so they
@@ -1274,6 +1274,9 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     float wisps = soft_ramp(big.g * 0.3 + fib * 0.8, 1.0 - cover * 0.6, 1.3 - cover * 0.6, 0.12 + 0.1 * lod1);
     float veil = smoothstep(0.6, 1.0, cover) * (0.06 + 0.12 * fib);
     float d = max(wisps * (0.08 + 0.3 * fib * fib), veil);
+    // break the strands up along their length (patches 50-100 km): unbroken they ran
+    // across a whole orbital view like searchlight beams
+    d *= smoothstep(0.3, 0.7, noise3(vec3(uw / 70.0, vw / 30.0, 4.4)).g + 0.15 * (big.r - 0.5));
     // cirrocumulus: patches of tiny rippled cells
     float ccp = smoothstep(0.62, 0.8, big.b) * smoothstep(0.2, 0.5, c);
     if (ccp > 0.0 && fp < 1.0) {
