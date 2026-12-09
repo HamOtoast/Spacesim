@@ -1243,6 +1243,8 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
 // +-0.15, so 1 - |2n - 1| sat at 0.7-1 nearly everywhere and the "threads" were a
 // flat veil, +-2 grey levels from orbit)
 float ridge(float n) { float r = clamp(1.0 - abs(n - 0.47) * 3.5, 0.0, 1.0); return r * r; }
+// the broad ridge the cirrus coverage was tuned on (0.7-1 over most of the field)
+float ridge0(float n) { return 1.0 - abs(2.0 * n - 1.0); }
 
 // thin cirrus sheet: rgb luminance, a opacity.
 // Real cirrus is ice falling out of small generating heads and being drawn into long
@@ -1278,23 +1280,27 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     // read as threads: ~8 km strands (resolved even from orbit), ~3 km and ~1 km
     // threads up close. A real cirrus sheet is faint (optical depth ~0.03-0.3):
     // from orbit it only lightens the sea a little, in fibrous streaks.
-    float f0 = ridge(noise3(vec3(uw / 140.0, vw / 9.0, 2.7)).b);
-    float f1 = 0.43, f2 = 0.43;   // (the ridges' mean)
+    float f0 = ridge0(noise3(vec3(uw / 140.0, vw / 9.0, 2.7)).b);
+    float f1 = 0.5, f2 = 0.5;
     float lod1 = smoothstep(0.4, 2.0, fp), lod2 = smoothstep(0.1, 0.6, fp);
-    if (lod1 < 1.0) f1 = mix(ridge(noise3(vec3(uw / 45.0, vw / 3.0, 1.3)).g), 0.43, lod1);
-    if (lod2 < 1.0) f2 = mix(ridge(noise3(vec3(uw / 14.0, vw / 0.9, 5.1)).b), 0.43, lod2);
+    if (lod1 < 1.0) f1 = mix(ridge0(noise3(vec3(uw / 45.0, vw / 3.0, 1.3)).r), 0.5, lod1);
+    if (lod2 < 1.0) f2 = mix(ridge0(noise3(vec3(uw / 14.0, vw / 0.9, 5.1)).g), 0.5, lod2);
     float fib = f0 * 0.45 + f1 * 0.35 + f2 * 0.2;
     // where it's sparse: separate wisps; where it's widespread: a veil with threads in it
     float cover = c * (0.55 + 0.9 * big.r) - 0.15;
-    // (+0.1: the sharper ridges spread fib wider, and its upper tail is where the
-    // threshold sits: at +0.26 the wisps merged into a grey veil over a whole ocean)
-    float wisps = soft_ramp(big.g * 0.3 + fib * 0.8 + 0.1, 1.0 - cover * 0.6, 1.3 - cover * 0.6, 0.12 + 0.1 * lod1);
+    float wisps = soft_ramp(big.g * 0.3 + fib * 0.8, 1.0 - cover * 0.6, 1.3 - cover * 0.6, 0.12 + 0.1 * lod1);
     float veil = smoothstep(0.6, 1.0, cover) * (0.06 + 0.12 * fib);
     // (contrast between filaments: at fib^2 the veil came out flat to +-2 from orbit)
-    float d = max(wisps * (0.03 + 1.8 * fib * fib * fib), veil * (0.5 + 1.6 * f0 * f0));
+    float d = max(wisps * (0.03 + 0.55 * fib * fib * fib), veil * (0.4 + 1.2 * f0 * f0));
     // break the strands up along their length (patches 50-100 km): unbroken they ran
     // across a whole orbital view like searchlight beams
     d *= smoothstep(0.3, 0.7, noise3(vec3(uw / 70.0, vw / 30.0, 4.4)).g + 0.15 * (big.r - 0.5));
+    // visible strands: a narrow ridge ~1 km across the wind (1-3 px from orbit) that
+    // modulates the density about its mean (~1), so the sheet reads as threads with
+    // gaps instead of a flat veil. (Fed into the coverage threshold instead, its wide
+    // spread tipped the wisps into a grey sheet over a whole ocean.)
+    float sr = mix(ridge(noise3(vec3(uw / 140.0, vw / 9.0, 2.7)).g), 0.43, smoothstep(0.8, 2.0, fp));
+    d *= 0.4 + 1.4 * sr;
     // cirrocumulus: patches of tiny rippled cells
     // (patches ~100 km, in ~10% of the cirrus: from big.b, a 10-km Worley, they sat
     // everywhere, and their 100-m cells, far below a pixel from orbit, averaged into a
