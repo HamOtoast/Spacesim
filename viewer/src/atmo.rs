@@ -1182,11 +1182,15 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
             // multiple-scattering octaves (brighter, softer interiors) and silver lining
             float ms = 0.0;
             float a = 1.0, b = 1.0, g = 1.0;
+            // (from above, octaves falling 0.38x give the flanks away from the sun their
+            // shade; from below the same falloff crushed the bases to a grey slab: the
+            // diffuse light through a cloud is what lights its base)
+            float af = above ? 0.38 : 0.5;
             for (int k = 0; k < 4; k++) {
                 ms += a * exp(-od * b) * (phase_hg(nu, 0.72 * g) * 0.7 + phase_hg(nu, -0.25 * g) * 0.3);
                 // (b falls by 0.5 per octave, not 0.4: light leaking through a thick
                 // cumulus kept its base nearly as bright as its top seen from below)
-                a *= 0.38; b *= 0.5; g *= 0.5;
+                a *= af; b *= 0.5; g *= 0.5;
             }
             float powder = 1.0 - 0.8 * exp(-ext * 0.8 * CL_S);
             float hn = clamp((length(p) - atm_a.x - CL_BOT) / (6.0 * CL_S), 0.0, 1.0);
@@ -1235,7 +1239,10 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
 }
 
 // ridged noise: thin bright threads where the noise crosses its middle value
-float ridge(float n) { return 1.0 - abs(2.0 * n - 1.0); }
+// (centred on the Worley channels' median, 0.47, and narrow: they spread only
+// +-0.15, so 1 - |2n - 1| sat at 0.7-1 nearly everywhere and the "threads" were a
+// flat veil, +-2 grey levels from orbit)
+float ridge(float n) { float r = clamp(1.0 - abs(n - 0.47) * 3.5, 0.0, 1.0); return r * r; }
 
 // thin cirrus sheet: rgb luminance, a opacity.
 // Real cirrus is ice falling out of small generating heads and being drawn into long
@@ -1272,17 +1279,17 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     // threads up close. A real cirrus sheet is faint (optical depth ~0.03-0.3):
     // from orbit it only lightens the sea a little, in fibrous streaks.
     float f0 = ridge(noise3(vec3(uw / 140.0, vw / 9.0, 2.7)).b);
-    float f1 = 0.5, f2 = 0.5;
+    float f1 = 0.43, f2 = 0.43;   // (the ridges' mean)
     float lod1 = smoothstep(0.4, 2.0, fp), lod2 = smoothstep(0.1, 0.6, fp);
-    if (lod1 < 1.0) f1 = mix(ridge(noise3(vec3(uw / 45.0, vw / 3.0, 1.3)).r), 0.5, lod1);
-    if (lod2 < 1.0) f2 = mix(ridge(noise3(vec3(uw / 14.0, vw / 0.9, 5.1)).g), 0.5, lod2);
+    if (lod1 < 1.0) f1 = mix(ridge(noise3(vec3(uw / 45.0, vw / 3.0, 1.3)).g), 0.43, lod1);
+    if (lod2 < 1.0) f2 = mix(ridge(noise3(vec3(uw / 14.0, vw / 0.9, 5.1)).b), 0.43, lod2);
     float fib = f0 * 0.45 + f1 * 0.35 + f2 * 0.2;
     // where it's sparse: separate wisps; where it's widespread: a veil with threads in it
     float cover = c * (0.55 + 0.9 * big.r) - 0.15;
-    float wisps = soft_ramp(big.g * 0.3 + fib * 0.8, 1.0 - cover * 0.6, 1.3 - cover * 0.6, 0.12 + 0.1 * lod1);
+    float wisps = soft_ramp(big.g * 0.3 + fib * 0.8 + 0.26, 1.0 - cover * 0.6, 1.3 - cover * 0.6, 0.12 + 0.1 * lod1);
     float veil = smoothstep(0.6, 1.0, cover) * (0.06 + 0.12 * fib);
     // (contrast between filaments: at fib^2 the veil came out flat to +-2 from orbit)
-    float d = max(wisps * (0.03 + 0.55 * fib * fib * fib), veil * (0.4 + 1.2 * f0 * f0));
+    float d = max(wisps * (0.03 + 1.8 * fib * fib * fib), veil * (0.5 + 1.6 * f0 * f0));
     // break the strands up along their length (patches 50-100 km): unbroken they ran
     // across a whole orbital view like searchlight beams
     d *= smoothstep(0.3, 0.7, noise3(vec3(uw / 70.0, vw / 30.0, 4.4)).g + 0.15 * (big.r - 0.5));
@@ -1290,7 +1297,7 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     float ccp = smoothstep(0.62, 0.8, big.b) * smoothstep(0.2, 0.5, c);
     if (ccp > 0.0 && fp < 1.0) {
         float rip = 0.5 + 0.5 * sin(v * 6.0 + 3.0 * wp.r);
-        float cc = noise3(vec3(u / 0.9, v / 0.6, 9.0)).r * 0.6 + rip * 0.4;
+        float cc = noise3(vec3(u / 0.9, v / 0.6, 9.0)).g * 0.6 + rip * 0.4;
         d = max(d, ccp * smoothstep(0.55, 0.75, cc) * 0.5 * (1.0 - smoothstep(0.3, 1.0, fp)));
     }
     // a cyclone's canopy: thick, but striated by the outflow and lumpy over the towers
@@ -1322,19 +1329,21 @@ vec4 altocumulus(vec3 ro, vec3 rd, float t) {
     float u = dot(bf, east), v = dot(bf, north);
     // where: ahead of / around fronts and in the mid-latitudes' unsettled air, as
     // patches 30-200 km across; rarely in the dry subtropics
-    vec4 pn = noise3(vec3(u / 120.0, v / 90.0, 7.0 + tm * 3e-5));
-    float amt = clamp(w.a * 1.3 + 0.35 * w.g * w.r + 0.3, 0.0, 1.0) * smoothstep(0.5, 0.78, pn.r + 0.25 * w.a);
+    // (G, a Worley fBm, median 0.47 +- 0.15: the Perlin-Worley R channel's median is
+    // 0.25 and it almost never passed 0.5, so the layer never formed anywhere)
+    vec4 pn = noise3(vec3(u / 600.0, v / 450.0, 7.0 + tm * 3e-5));
+    float amt = clamp(w.a * 1.3 + 0.35 * w.g * w.r + 0.3, 0.0, 1.0) * smoothstep(0.45, 0.62, pn.g + 0.25 * w.a);
     if (amt < 0.02) return vec4(0.0);
     float fp = t * atm_cl.y;
     // cells ~1-2 km, in rows across the wind where the shear is right
-    float rows = smoothstep(0.4, 0.7, pn.g);
+    float rows = smoothstep(0.4, 0.6, pn.b);
     vec4 wp = noise3(vec3(u / 25.0, v / 25.0, 2.0));
     float uw = u + (wp.r - 0.5) * 8.0, vw = v + (wp.g - 0.5) * 8.0;
     float lod = smoothstep(0.15, 1.2, fp);
     float cell = 0.5;
     if (lod < 1.0) {
-        float n1 = noise3(vec3(uw / 1.6, vw / 1.6, 4.0 + tm * 1e-4)).r;
-        float n2 = noise3(vec3(uw / 0.6, vw / 0.6, 1.0)).g;
+        float n1 = noise3(vec3(uw / 4.0, vw / 4.0, 4.0 + tm * 1e-4)).g;   // ~0.5 km cells
+        float n2 = noise3(vec3(uw / 1.5, vw / 1.5, 1.0)).b;
         float rip = 0.5 + 0.5 * sin(uw * 3.2 + 2.5 * wp.b);
         cell = mix(mix(n1 * 0.75 + n2 * 0.25, n1 * 0.45 + rip * 0.45 + n2 * 0.1, rows), 0.5, lod);
     }
@@ -1490,7 +1499,9 @@ void render_ray(vec3 ro, vec3 rd, float tmax, float jitter, out vec3 L, out vec3
 // clipping), then the sRGB-like gamma that lifts midtones and shadows
 vec3 tonemap(vec3 L) {
     vec3 x = max(L, vec3(0.0)) * atm_cam.w;
-    vec3 f = clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+    // (normalised so x = 3 reaches white: the bare fit only got there at x ~ 7, and
+    // sunlit cloud tops stalled at 232-240 while a photo's sit at 245-255)
+    vec3 f = clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14) * 1.048, 0.0, 1.0);
     return pow(f, vec3(1.0 / 2.2));
 }
 

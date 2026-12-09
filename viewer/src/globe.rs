@@ -587,8 +587,8 @@ void main() {
         // gives: at full strength the land drowned in a blue-grey wash. Not near
         // grazing, where the sky pass draws the same air at full strength.
         float alt = length(ro) - atm_a.x;
-        float steep = smoothstep(0.3, 0.7, dot(-rd, normalize(p)));
-        L *= 1.0 - 0.35 * smoothstep(20.0, 150.0, alt) * steep;
+        float steep = smoothstep(0.05, 0.35, dot(-rd, normalize(p)));
+        L *= 1.0 - 0.35 * smoothstep(3.0, 60.0, alt) * steep;
     } else {
         float term = smoothstep(-0.01, 0.01, geo);
         float lambert = max(dot(n, l), 0.0) * term * sun_dir.w * (1.0 + dsum * 0.8) * ship_shadow(v_world, l);
