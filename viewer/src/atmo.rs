@@ -842,7 +842,7 @@ float tc_outflow(vec3 bf) {
         float th = atan(dot(n, e2), dot(n, e1));
         float spin = tc.x < 0.0 ? -1.0 : 1.0;
         float rot = th * spin + atm_cl.x * 2e-5;
-        x *= 1.0 / (1.0 + 0.3 * cos(th - 1.3 + float(i)));
+        x *= 1.0 / (1.0 + 0.15 * cos(th - 1.3 + float(i)));
         vec4 nz = noise3(bf / 60.0 + vec3(float(i) * 7.0, 0.0, atm_cl.x * 1e-5));
         // (~50 km breaks: at bf / 14 and bf / 50 the cells speckled the sheet from orbit)
         vec4 nf = noise3(bf / 200.0 + vec3(float(i) * 3.0, 1.0, 0.0));
@@ -855,8 +855,10 @@ float tc_outflow(vec3 bf) {
         // 1-2 px wide from 400 km and broke into speckle)
         // (thin and long: ~100 fibres around the storm, stretched along the spiral; on the
         // 4-period channel at so * 0.8 they came out as round 40-80 px blotches)
-        float sn = noise3(vec3(so * 2.2 + 0.5 * nz.a, log(max(x, 1.0)) * 0.25, float(i) * 1.7)).g;
-        float st = 0.25 + 1.3 * ridge0(sn);
+        // (density in narrow ridges, clear sea between: as a broad ridge the sheet came out
+        // an even milky haze; ISS photos show separate streaks over ~30-50% of the area)
+        float sn = noise3(vec3(so * 1.6 + 0.5 * nz.a, log(max(x, 1.0)) * 0.12, float(i) * 1.7)).g;
+        float st = 0.1 + 3.2 * ridge(sn);
         // (out past the rain bands, which reach ~8 rm: inside them it was hidden under the deck)
         // (out to ~25-35 rm, ~1000 km, thinning with distance: ending at ~12 rm it only
         // whitened the outer band and left the open sea around the storm untouched)
@@ -1200,7 +1202,7 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
     // sun gain: brighter tops from above, rising with altitude (at 12 everywhere the
     // 30 km view clipped into a flat white plateau, while from orbit the brightest tops
     // still fell short of the clip at 225-240)
-    float sgain = above ? mix(9.0, 14.0, smoothstep(40.0, 300.0, length(ro) - atm_a.x)) : 8.0;
+    float sgain = above ? mix(10.0, 15.0, smoothstep(40.0, 300.0, length(ro) - atm_a.x)) : 8.0;
     // from above, where the weather holds only low cloud (no fronts, no towers),
     // start at the top of the low clouds instead of the shell top: the steps then
     // go to the cumulus themselves (finer, less noisy) rather than to empty air
@@ -1255,9 +1257,12 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
             // (from above, octaves falling 0.38x give the flanks away from the sun their
             // shade; from below the same falloff crushed the bases to a grey slab: the
             // diffuse light through a cloud is what lights its base)
-            float af = above ? 0.38 : 0.5;
+            float af = above ? 0.3 : 0.5;
+            // (from above the first octave's shadowing is steeper: at 0.38 / 1.0 the tops
+            // were bright but flat, interior contrast ~6 against >= 10 in photos)
+            float ob = above ? 1.3 : 1.0;
             for (int k = 0; k < 4; k++) {
-                ms += a * exp(-od * b) * (phase_hg(nu, 0.72 * g) * 0.7 + phase_hg(nu, -0.25 * g) * 0.3);
+                ms += a * exp(-od * b * ob) * (phase_hg(nu, 0.72 * g) * 0.7 + phase_hg(nu, -0.25 * g) * 0.3);
                 // (b falls by 0.5 per octave, not 0.4: light leaking through a thick
                 // cumulus kept its base nearly as bright as its top seen from below)
                 a *= af; b *= 0.5; g *= 0.5;
