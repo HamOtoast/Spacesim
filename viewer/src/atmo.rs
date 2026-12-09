@@ -1383,7 +1383,7 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     float bumps = noise3(vec3(u / 18.0, v / 18.0, 6.1)).r;
     d = max(d, canopy * (0.5 + 0.25 * fib + 0.25 * bumps));
     // (not times fib: its ~0.5 km threads are sub-pixel from orbit and speckled the sheet)
-    d = max(d, clamp(ofl, 0.0, 1.0) * 0.18);   // (0.3: its brightest 1% was +72 over the sea)
+    d = max(d, clamp(ofl, 0.0, 1.0) * 0.15);   // (0.3: its brightest 1% was +72 over the sea)
     d = clamp(d, 0.0, 0.95);
     if (d <= 0.003) return vec4(0.0);
     float nu = dot(rd, atm_sun.xyz);
