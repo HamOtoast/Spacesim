@@ -816,7 +816,7 @@ vec4 weather_at(vec3 bf) {
         w.a = max(w.a, cdo * 0.85 * k + band * 0.8 * k + 0.35 * k * (1.0 - smoothstep(4.0, 12.0, x)));
         // the eye: clear (only low cloud debris), down to the sea
         // (a floor of low stratocumulus: from orbit a real eye is grey-blue, not black sea)
-        w = mix(w, vec4(0.12, 0.05, 0.0, 0.0), eye);
+        w = mix(w, vec4(0.05, 0.05, 0.0, 0.0), eye);
     }
     return w;
 }
@@ -1341,6 +1341,13 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     float day = smoothstep(-0.12, 0.3, dot(normalize(p), atm_sun.xyz)) * atm_sun.w;
     // ice: strongly forward scattering, bright and white, faintly blue-lit from the sky
     vec3 col = sunc * (phase_hg(nu, 0.6) * 0.7 + 0.08) * 3.0 + vec3(0.32, 0.5, 0.95) * day * E_SUN * 0.03;
+    // a cyclone's canopy is lumpy: overshooting tops ~5-15 km across stand up bright,
+    // the troughs between them sit in shade (flat, the core read as an airbrushed disc)
+    if (canopy > 0.0) {
+        vec4 tb = noise3(vec3(u / 9.0, v / 9.0, 2.2 + tm * 3e-5));
+        float relief = (tb.g - 0.47) * 1.4 + (noise3(vec3(u / 3.0, v / 3.0, 8.1)).b - 0.47) * 0.5 * (1.0 - smoothstep(0.5, 2.0, fp));
+        col *= 1.0 + canopy * clamp(relief, -0.35, 0.3);
+    }
     return vec4(col * d, d);
 }
 
