@@ -1743,7 +1743,9 @@ void main() {
                     // (non-fresh pixels lean a little on the smooth upsample too, so a
                     // still camera does not freeze the history's blocks in place)
                     outc = fresh ? mix(h, own, rs.w) : mix(h, up, rs.w * 0.5);
-                    outc = mix(outc, mix(outc, blur, 0.5), flat_);
+                    // (scaled by the blend weight: at full strength it mixed a quarter of this
+                    // frame's noisy samples into every pixel, every frame, and settled views shimmered)
+                    outc = mix(outc, mix(outc, blur, 0.5), flat_ * min(1.0, rs.w * 3.0));
                     float r = ign(gl_FragCoord.yx + rs2.zw * 7.0) - 0.5;
                     outc.rgb += r * max(outc.rgb, vec3(1e-3)) * 2e-3;
                     outc.a += r * 2e-3;
@@ -2109,6 +2111,7 @@ impl Atmospheres {
                 // (the clouds' own drift is far below a pixel per frame)
                 let moved = jump > 0.002 || (h.f[0] - vf[0]).abs() + (h.f[1] - vf[1]).abs() + (h.f[2] - vf[2]).abs() > 1e-5;
                 self.still = if moved || dt > 0.5 { 0 } else { self.still.saturating_add(1) };
+                if std::env::var("VIEWER_DEBUG_STILL").is_ok() { eprintln!("still {} jump {} dt {} w {}", self.still, jump, dt, weight); }
                 if self.still > 32 {
                     weight = weight.min(0.02);
                 }
