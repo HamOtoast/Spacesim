@@ -844,7 +844,8 @@ float tc_outflow(vec3 bf) {
         float rot = th * spin + atm_cl.x * 2e-5;
         x *= 1.0 / (1.0 + 0.3 * cos(th - 1.3 + float(i)));
         vec4 nz = noise3(bf / 60.0 + vec3(float(i) * 7.0, 0.0, atm_cl.x * 1e-5));
-        vec4 nf = noise3(bf / 14.0 + vec3(float(i) * 3.0, 1.0, 0.0));
+        // (~12 km breaks: at bf / 14 its 3.5 km cells speckled the sheet from orbit)
+        vec4 nf = noise3(bf / 50.0 + vec3(float(i) * 3.0, 1.0, 0.0));
         float so = -rot + 1.2 * log(max(x, 1.0));
         // streaks ~15-30 km apart, broken along their length; the outer edge wanders
         // (irregular fibres: a ridged noise across the spiral, stretched along it; a pure
