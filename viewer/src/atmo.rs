@@ -857,7 +857,11 @@ float tc_outflow(vec3 bf) {
         // 4-period channel at so * 0.8 they came out as round 40-80 px blotches)
         // (density in narrow ridges, clear sea between: as a broad ridge the sheet came out
         // an even milky haze; ISS photos show separate streaks over ~30-50% of the area)
-        float sn = noise3(vec3(so * 1.6 + 0.5 * nz.a, log(max(x, 1.0)) * 0.12, float(i) * 1.7)).g;
+        // (averaged along the streak, so it's silky lengthwise: thresholding one sample
+        // turned the noise's fine octaves into a sugary stipple; a ~200 km warp varies
+        // the spacing, evenly spaced they fanned out like spokes)
+        vec3 sq = vec3(so * 1.6 + 0.5 * nz.a + 2.5 * (nf.g - 0.47), log(max(x, 1.0)) * 0.12, float(i) * 1.7);
+        float sn = (noise3(sq).g + noise3(sq + vec3(0.0, 0.045, 0.0)).g + noise3(sq - vec3(0.0, 0.045, 0.0)).g) / 3.0;
         // (the top ~25% of the noise, stretched ~13:1 along the spiral: a ridge at 0.47, the
         // channel's median, was dense almost everywhere with speckled dark gaps)
         float st = 0.1 + 2.3 * smoothstep(0.45, 0.8, sn);   // (0.5-0.75: the steep ramp turned the fine octaves into grain)
@@ -1204,7 +1208,7 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
     // sun gain: brighter tops from above, rising with altitude (at 12 everywhere the
     // 30 km view clipped into a flat white plateau, while from orbit the brightest tops
     // still fell short of the clip at 225-240)
-    float sgain = above ? mix(10.0, 15.0, smoothstep(40.0, 300.0, length(ro) - atm_a.x)) : 8.0;
+    float sgain = above ? mix(8.0, 12.0, smoothstep(40.0, 300.0, length(ro) - atm_a.x)) : 8.0;
     // from above, where the weather holds only low cloud (no fronts, no towers),
     // start at the top of the low clouds instead of the shell top: the steps then
     // go to the cumulus themselves (finer, less noisy) rather than to empty air
@@ -1285,7 +1289,11 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
                     // distant bases drew straight dark streaks along the horizon
                     * (1.0 + 2.0 * smoothstep(15.0, 70.0, t) * float(!above));
             // (sunlit tops of real cumulus sit at the white point: 245-255 in a photo)
-            vec3 S = sunc * ms * powder * sgain + amb;
+            // from above, the faces turned to the sun (little cloud between them and the sun)
+            // get their own boost: raising the gain overall only slid the whole range up or
+            // down together, never pulling the sunlit faces apart from the body
+            float face = above ? 1.0 + 0.9 * exp(-od * 4.0) : 1.0;
+            vec3 S = sunc * ms * powder * sgain * face + amb;
             float tr = exp(-ext * dt);
             float w = T * (1.0 - tr);
             // aerial perspective between where the ray entered the cloud layer and this
