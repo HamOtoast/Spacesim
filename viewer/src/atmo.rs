@@ -1118,7 +1118,7 @@ float light_od(vec3 p, float fp) {
     // (x1.5: the light path through a cumulus is denser than the view's smoothed
     // density; at x1 the flanks facing away from the sun stayed nearly as white as
     // the sunlit tops seen from above)
-    return od * SIGMA * 1.2;
+    return od * SIGMA * 1.6;
 }
 
 // raymarch the cloud layer between c0 and c1: rgb luminance, a transmittance
@@ -1186,7 +1186,7 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
                 ms += a * exp(-od * b) * (phase_hg(nu, 0.72 * g) * 0.7 + phase_hg(nu, -0.25 * g) * 0.3);
                 // (b falls by 0.5 per octave, not 0.4: light leaking through a thick
                 // cumulus kept its base nearly as bright as its top seen from below)
-                a *= 0.5; b *= 0.5; g *= 0.5;
+                a *= 0.38; b *= 0.5; g *= 0.5;
             }
             float powder = 1.0 - 0.8 * exp(-ext * 0.8 * CL_S);
             float hn = clamp((length(p) - atm_a.x - CL_BOT) / (6.0 * CL_S), 0.0, 1.0);
@@ -1204,7 +1204,7 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
                     // distant bases drew straight dark streaks along the horizon
                     * (1.0 + 2.0 * smoothstep(15.0, 70.0, t) * float(!above));
             // (sunlit tops of real cumulus sit at the white point: 245-255 in a photo)
-            vec3 S = sunc * ms * powder * 4.2 + amb;
+            vec3 S = sunc * ms * powder * 8.0 + amb;
             float tr = exp(-ext * dt);
             float w = T * (1.0 - tr);
             // aerial perspective between where the ray entered the cloud layer and this
@@ -1338,7 +1338,8 @@ vec4 altocumulus(vec3 ro, vec3 rd, float t) {
         float rip = 0.5 + 0.5 * sin(uw * 3.2 + 2.5 * wp.b);
         cell = mix(mix(n1 * 0.75 + n2 * 0.25, n1 * 0.45 + rip * 0.45 + n2 * 0.1, rows), 0.5, lod);
     }
-    float d = soft_ramp(cell, 1.0 - amt * 0.55, 1.25 - amt * 0.55, 0.22 * lod);
+    // (cell noise rarely passes 0.7: at 1.0 - amt * 0.55 the sheet never showed in any view)
+    float d = soft_ramp(cell, 0.64 - amt * 0.3, 0.84 - amt * 0.3, 0.22 * lod);
     // widespread: merges into a grey altostratus sheet
     d = max(d, smoothstep(0.7, 1.0, amt) * 0.6);
     d = clamp(d * 0.9, 0.0, 0.92);

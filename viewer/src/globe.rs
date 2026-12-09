@@ -582,6 +582,13 @@ void main() {
         vec3 sky = mix(vec3(0.75, 0.85, 1.0), atm_ray.rgb / max(atm_ray.b, 1e-6), 0.35) * 0.2 * day + vec3(0.24, 0.25, 0.28) * (1.0 - cs) * day + 0.002;
         c = albedo * (sunc * lambert + sky * (0.6 + 0.4 * max(dot(n, up), 0.0))) + sunc * glint;
         render_ray(ro, rd, dk, hash12(gl_FragCoord.xy), L, T);
+        // looking steeply down from orbit, a camera (white-balanced, often with a haze
+        // filter) records far less of the blue path radiance than the bare physics
+        // gives: at full strength the land drowned in a blue-grey wash. Not near
+        // grazing, where the sky pass draws the same air at full strength.
+        float alt = length(ro) - atm_a.x;
+        float steep = smoothstep(0.3, 0.7, dot(-rd, normalize(p)));
+        L *= 1.0 - 0.35 * smoothstep(20.0, 150.0, alt) * steep;
     } else {
         float term = smoothstep(-0.01, 0.01, geo);
         float lambert = max(dot(n, l), 0.0) * term * sun_dir.w * (1.0 + dsum * 0.8) * ship_shadow(v_world, l);
