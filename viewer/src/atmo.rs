@@ -815,6 +815,14 @@ vec4 weather_at(vec3 bf) {
     return w;
 }
 
+// ridged noise: thin bright threads where the noise crosses its middle value
+// (centred on the Worley channels' median, 0.47, and narrow: they spread only
+// +-0.15, so 1 - |2n - 1| sat at 0.7-1 nearly everywhere and the "threads" were a
+// flat veil, +-2 grey levels from orbit)
+float ridge(float n) { float r = clamp(1.0 - abs(n - 0.47) * 3.5, 0.0, 1.0); return r * r; }
+// the broad ridge the cirrus coverage was tuned on (0.7-1 over most of the field)
+float ridge0(float n) { return 1.0 - abs(2.0 * n - 1.0); }
+
 // a cyclone's outflow cirrus at bf: thin ice combed into fine curved streaks spiralling
 // out (against the low-level bands) to ~150-300 km, fraying at its edge. Drawn as its
 // own sheet in cirrus(): raising the ordinary cirrus coverage there let almost none
@@ -839,7 +847,10 @@ float tc_outflow(vec3 bf) {
         vec4 nf = noise3(bf / 14.0 + vec3(float(i) * 3.0, 1.0, 0.0));
         float so = -rot + 1.2 * log(max(x, 1.0));
         // streaks ~15-30 km apart, broken along their length; the outer edge wanders
-        float st = pow(0.5 + 0.5 * cos(40.0 * so + 6.0 * nz.a + 3.0 * (nf.g - 0.47)), 2.0);
+        // (irregular fibres: a ridged noise across the spiral, stretched along it; a pure
+        // cosine drew evenly spaced zebra stripes)
+        float st = ridge(noise3(vec3(so * 5.0 + 2.0 * nz.a, log(max(x, 1.0)) * 1.5, float(i) * 1.7)).g) * 1.6
+            + 0.4 * ridge(noise3(vec3(so * 13.0, log(max(x, 1.0)) * 3.0, float(i) * 2.3 + 0.5)).b);
         // (out past the rain bands, which reach ~8 rm: inside them it was hidden under the deck)
         float ring = smoothstep(3.0, 6.0, x) * (1.0 - smoothstep(9.0, 15.0 + 8.0 * nz.r + 4.0 * (nf.b - 0.47), x));
         o = max(o, ring * st * smoothstep(0.25, 0.6, nf.r + 0.2) * tc.w);
@@ -1282,13 +1293,6 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
     return vec4(L, T);
 }
 
-// ridged noise: thin bright threads where the noise crosses its middle value
-// (centred on the Worley channels' median, 0.47, and narrow: they spread only
-// +-0.15, so 1 - |2n - 1| sat at 0.7-1 nearly everywhere and the "threads" were a
-// flat veil, +-2 grey levels from orbit)
-float ridge(float n) { float r = clamp(1.0 - abs(n - 0.47) * 3.5, 0.0, 1.0); return r * r; }
-// the broad ridge the cirrus coverage was tuned on (0.7-1 over most of the field)
-float ridge0(float n) { return 1.0 - abs(2.0 * n - 1.0); }
 
 // thin cirrus sheet: rgb luminance, a opacity.
 // Real cirrus is ice falling out of small generating heads and being drawn into long
@@ -1363,7 +1367,7 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     // a cyclone's canopy: thick, but striated by the outflow and lumpy over the towers
     float bumps = noise3(vec3(u / 18.0, v / 18.0, 6.1)).r;
     d = max(d, canopy * (0.5 + 0.25 * fib + 0.25 * bumps));
-    d = max(d, ofl * 0.4 * (0.6 + 0.6 * fib));
+    d = max(d, clamp(ofl, 0.0, 1.2) * 0.3 * (0.6 + 0.6 * fib));
     d = clamp(d, 0.0, 0.95);
     if (d <= 0.003) return vec4(0.0);
     float nu = dot(rd, atm_sun.xyz);
