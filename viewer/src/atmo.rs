@@ -1296,11 +1296,14 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     // across a whole orbital view like searchlight beams
     d *= smoothstep(0.3, 0.7, noise3(vec3(uw / 70.0, vw / 30.0, 4.4)).g + 0.15 * (big.r - 0.5));
     // cirrocumulus: patches of tiny rippled cells
-    float ccp = smoothstep(0.62, 0.8, big.b) * smoothstep(0.2, 0.5, c);
-    if (ccp > 0.0 && fp < 1.0) {
+    // (patches ~100 km, in ~10% of the cirrus: from big.b, a 10-km Worley, they sat
+    // everywhere, and their 100-m cells, far below a pixel from orbit, averaged into a
+    // grey veil with the ripples aliased into diagonal streaks)
+    float ccp = smoothstep(0.66, 0.8, noise3(vec3(u / 900.0, v / 700.0, 3.3)).g) * smoothstep(0.2, 0.5, c);
+    if (ccp > 0.0 && fp < 0.25) {
         float rip = 0.5 + 0.5 * sin(v * 6.0 + 3.0 * wp.r);
         float cc = noise3(vec3(u / 0.9, v / 0.6, 9.0)).g * 0.6 + rip * 0.4;
-        d = max(d, ccp * smoothstep(0.62, 0.8, cc) * 0.5 * (1.0 - smoothstep(0.3, 1.0, fp)));
+        d = max(d, ccp * smoothstep(0.62, 0.8, cc) * 0.5 * (1.0 - smoothstep(0.05, 0.25, fp)));
     }
     // a cyclone's canopy: thick, but striated by the outflow and lumpy over the towers
     float bumps = noise3(vec3(u / 18.0, v / 18.0, 6.1)).r;
