@@ -902,7 +902,7 @@ float cloud_density(vec3 p, float fp) {
         // N(D) ~ D^-2): mesoscale lifting decides where puffs merge into large
         // clumps and where clear gaps open, the small cells only shape them.
         // (small cells alone drew an even salt-and-pepper field of dots)
-        cell = mix(cell, small * 0.42 + org * 0.18 + med * 0.5 + cluster * 0.35 - 0.24, fw);
+        cell = mix(cell, small * 0.55 + org * 0.2 + med * 0.4 + cluster * 0.28 - 0.22, fw);
         // a sparse puff field's threshold sits in the noise's upper tail: a wide
         // stand-in spread puts far too much mass above it, and from orbit the
         // field turned into a grey near-overcast veil. Use the noise's real spread.
@@ -926,7 +926,7 @@ float cloud_density(vec3 p, float fp) {
         float sc = 1.0 - smoothstep(0.0, 0.35, ty);   // stratocumulus: flat lumpy deck
         // stratocumulus: closed cells ~15 km across, lumpy inside
         // cumulus: clumps from the mesoscale (15-150 km), individual cells inside them
-        float x = mix(med * 0.45 + cluster * 0.35 + cell * 0.5 - 0.02, med * 0.55 + cell * 0.35 + 0.3, sc);
+        float x = mix(med * 0.4 + cluster * 0.32 + cell * 0.6 - 0.04, med * 0.55 + cell * 0.35 + 0.3, sc);
         // threshold rises with height: flat bases, rounded (cauliflower) domes
         float near = 1.0 - smoothstep(0.06, 0.4, fp);
         // (- 0.08 near: the deep erosion up close eats volume the far LOD keeps)
@@ -935,7 +935,7 @@ float cloud_density(vec3 p, float fp) {
         // resolved up close the body ramps in gently (a density gradient from rim
         // to core), so the detail noise below can carve whole cauliflower lobes
         // out of it instead of only nibbling a razor-thin rim
-        d = soft_ramp(x, thr, thr + mix(mix(0.2, 0.13, fw), 0.3, near), spread) * smoothstep(0.0, 0.05, hr);
+        d = soft_ramp(x, thr, thr + mix(mix(0.16, 0.08, fw), 0.26, near), spread) * smoothstep(0.0, 0.05, hr);
         far = fc;
     }
     // ---- cumulonimbus: wide towers to the tropopause, flat anvils spreading far
@@ -988,7 +988,7 @@ float cloud_density(vec3 p, float fp) {
         float er = clamp(remap(d, df * 0.65, 1.0, 0.0, 1.0), 0.0, 1.0);
         // (a soft rim: real cumulus edges are fuzzy wisps, and a razor-thin ramp
         // aliased into stair-steps at reduced cloud resolution)
-        er = smoothstep(0.0, 0.38, er);
+        er = smoothstep(0.0, 0.24, er);
         // resolved up close, a cumulus is far denser than its area average:
         // sharp edges and bright, solid-looking domes instead of soft smoke
         d = mix(er * 2.2, d * 0.82, fd);
@@ -1098,9 +1098,9 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
             // sky light from above, less of it deep inside and under the cloud
             // (a cloud's shaded flanks are several times darker than its sunlit
             // tops: that contrast is what makes a cloud field look 3-D from above)
-            vec3 amb = (sky * (0.55 + 0.45 * hn) + vec3(0.2) * (1.0 - hn) * 0.3) * day * E_SUN * 0.02 * exp(-od * 0.06)
+            vec3 amb = (sky * (0.3 + 0.7 * hn) + vec3(0.2) * (1.0 - hn) * 0.3) * day * E_SUN * 0.02 * exp(-od * 0.12)
                 // light bounced off the ground and the cloud field lights the bases grey, not black
-                + vec3(0.85, 0.88, 0.92) * day * E_SUN * 0.011 * (1.0 - hn);
+                + vec3(0.85, 0.88, 0.92) * day * E_SUN * 0.005 * (1.0 - hn);
             // (sunlit tops of real cumulus sit at the white point: 245-255 in a photo)
             vec3 S = sunc * ms * powder * 4.2 + amb;
             float tr = exp(-ext * dt);
