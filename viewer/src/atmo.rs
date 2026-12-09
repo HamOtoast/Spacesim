@@ -995,10 +995,10 @@ float cloud_density(vec3 p, float fp) {
         // crumbling into a field of separate crumbs)
         // (df * 0.45: the noise only rounds off the surface into smooth lobes; deeper
         // erosion punched blue-sky pinholes through the body that read as grain)
-        float er = clamp(remap(d, df * 0.45, 1.0, 0.0, 1.0), 0.0, 1.0);
+        float er = clamp(remap(d, df * 0.55, 1.0, 0.0, 1.0), 0.0, 1.0);
         // (a soft rim: real cumulus edges are fuzzy wisps, and a razor-thin ramp
         // aliased into stair-steps at reduced cloud resolution)
-        er = smoothstep(0.0, 0.38, er);   // smooth, rounded surfaces (like a subdivided mesh), no crumbs
+        er = smoothstep(0.0, 0.3, er);   // smooth, rounded surfaces (like a subdivided mesh), no crumbs
         // resolved up close, a cumulus is far denser than its area average:
         // sharp edges and bright, solid-looking domes instead of soft smoke
         d = mix(er * 2.2, d * 0.82, fd);
@@ -1528,13 +1528,26 @@ void main() {
     // noise is larger than the real structure and read as a 2x2 checker:
     // there, take the neighbourhood mean instead of the lone fresh sample
     float flat_ = 1.0 - smoothstep(0.004, 0.03, sd.a);
-    own = mix(own, mean, 0.8 * flat_);
+    // a smooth blur centred on this pixel (four bilinear taps half a block away):
+    // the 3x3 texel mean is constant over each k x k block, and mixing it in drew
+    // the whole cloud layer as a grid of 2x2 blocks
+    vec4 blur = vec4(0.0);
+    float nb = 0.0;
+    for (int k = 0; k < 4; k++) {
+        vec2 o = (vec2(mod(float(k), 2.0), floor(float(k) / 2.0)) - 0.5) * rs.z;
+        vec4 c = upsample(px + o, ground);
+        if (c.a < 0.0) continue;
+        blur += c;
+        nb += 1.0;
+    }
+    blur = nb > 0.0 ? blur / nb : mean;
+    own = mix(own, blur, 0.8 * flat_);
     // light spatial denoise everywhere: the lone fresh sample carries the march's
     // jitter noise; a little of the 3x3 mean removes the speckle without blurring
     // edges much (the history then averages the rest over frames)
-    own = mix(own, mean, 0.3);
+    own = mix(own, blur, 0.3);
     vec4 up = upsample(px, ground);
-    if (up.a < 0.0) up = mean;
+    if (up.a < 0.0) up = blur;
     vec4 outc = fresh ? own : up;
     if (pcam.w > 0.5) {
         vec2 cs = cloud_span(ro, rd, tb);
@@ -1548,14 +1561,14 @@ void main() {
                 if (h.a >= 0.0) {
                     if (n > 0.0) {
                         // variance clipping: keep history within what the fresh samples allow
-                        vec4 lo = min(mean, up) - sd * 1.5 - vec4(vec3(0.01), 0.02);
-                        vec4 hi = max(mean, up) + sd * 1.5 + vec4(vec3(0.01), 0.02);
+                        vec4 lo = min(blur, up) - sd * 1.5 - vec4(vec3(0.01), 0.02);
+                        vec4 hi = max(blur, up) + sd * 1.5 + vec4(vec3(0.01), 0.02);
                         h = clamp(h, lo, hi);
                     }
                     // (non-fresh pixels lean a little on the smooth upsample too, so a
                     // still camera does not freeze the history's blocks in place)
                     outc = fresh ? mix(h, own, rs.w) : mix(h, up, rs.w * 0.5);
-                    outc = mix(outc, mix(outc, mean, 0.5), flat_);
+                    outc = mix(outc, mix(outc, blur, 0.5), flat_);
                     float r = ign(gl_FragCoord.yx + rs2.zw * 7.0) - 0.5;
                     outc.rgb += r * max(outc.rgb, vec3(1e-3)) * 2e-3;
                     outc.a += r * 2e-3;
