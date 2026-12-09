@@ -827,7 +827,7 @@ float tc_outflow(vec3 bf) {
         float la = radians(tc.x), lo = radians(tc.y);
         vec3 c = vec3(cos(la) * cos(lo), cos(la) * sin(lo), sin(la));
         float cd = dot(n, c);
-        if (cd < 0.99) continue;
+        if (cd < 0.98) continue;
         float x = acos(clamp(cd, -1.0, 1.0)) * atm_a.x / tc.z;
         vec3 e1 = normalize(cross(vec3(0.0, 0.0, 1.0), c));
         vec3 e2 = cross(c, e1);
@@ -840,7 +840,8 @@ float tc_outflow(vec3 bf) {
         float so = -rot + 1.2 * log(max(x, 1.0));
         // streaks ~15-30 km apart, broken along their length; the outer edge wanders
         float st = pow(0.5 + 0.5 * cos(40.0 * so + 6.0 * nz.a + 3.0 * (nf.g - 0.47)), 2.0);
-        float ring = smoothstep(2.0, 3.5, x) * (1.0 - smoothstep(4.0, 7.0 + 5.0 * nz.r + 3.0 * (nf.b - 0.47), x));
+        // (out past the rain bands, which reach ~8 rm: inside them it was hidden under the deck)
+        float ring = smoothstep(3.0, 6.0, x) * (1.0 - smoothstep(9.0, 15.0 + 8.0 * nz.r + 4.0 * (nf.b - 0.47), x));
         o = max(o, ring * st * smoothstep(0.25, 0.6, nf.r + 0.2) * tc.w);
     }
     return o;
