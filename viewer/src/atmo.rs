@@ -862,7 +862,9 @@ float tc_outflow(vec3 bf) {
         // nf.g varies every ~25 km, and even a 0.6 shift by it scrambled the streaks into
         // an isotropic cellular net)
         vec3 sq = vec3(so * 1.6 + 0.5 * nz.a, log(max(x, 1.0)) * 0.12, float(i) * 1.7);
-        float sn = (noise3(sq).g + noise3(sq + vec3(0.0, 0.012, 0.0)).g + noise3(sq - vec3(0.0, 0.012, 0.0)).g) / 3.0;
+        // (the Perlin-Worley channel, 4 periods: the 8-cell channel's finer octaves were
+        // ~2-5 km round cells cut by the threshold, a sugary grain inside the streaks)
+        float sn = noise3(sq).r + 0.22;
         // (the top ~25% of the noise, stretched ~13:1 along the spiral: a ridge at 0.47, the
         // channel's median, was dense almost everywhere with speckled dark gaps)
         float st = 0.1 + 2.3 * smoothstep(0.45, 0.8, sn);   // (0.5-0.75: the steep ramp turned the fine octaves into grain)
@@ -1168,6 +1170,11 @@ float cloud_density(vec3 p, float fp) {
         float sparse = max(fw, 1.0 - smoothstep(0.25, 0.55, cov));
         d = mix(d, min(thin, d), far * sparse * (1.0 - smoothstep(0.4, 0.75, d)));
     }
+    // whole regions ~30-80 km across differ in optical thickness: thin, low cloud next
+    // to thick convective tops (from orbit a uniform deck read as flat; between-region
+    // spread 6 against 12-25 in ISS photos)
+    vec4 nrg = noise3(bf / 300.0 + vec3(5.0, 11.0, 2.0));
+    d *= mix(0.45, 1.5, smoothstep(0.3, 0.65, nrg.g * 0.7 + nrg.b * 0.3));
     return d;
 }
 
@@ -1209,7 +1216,7 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
     // sun gain: brighter tops from above, rising with altitude (at 12 everywhere the
     // 30 km view clipped into a flat white plateau, while from orbit the brightest tops
     // still fell short of the clip at 225-240)
-    float sgain = above ? mix(10.0, 15.0, smoothstep(40.0, 300.0, length(ro) - atm_a.x)) : 8.0;
+    float sgain = above ? mix(9.0, 13.5, smoothstep(40.0, 300.0, length(ro) - atm_a.x)) : 8.0;
     // from above, where the weather holds only low cloud (no fronts, no towers),
     // start at the top of the low clouds instead of the shell top: the steps then
     // go to the cumulus themselves (finer, less noisy) rather than to empty air
