@@ -514,7 +514,8 @@ fn weather_map(land: Option<&space_physics::terrain::Terrain>) -> Vec<u8> {
                                 .clamp(0.0, 1.0);
                             // cirrus: streaks along the jet streams and anvil debris over the ITCZ
                             let streak = fbm([p[0] * 2.5, p[1] * 2.5, p[2] * 14.0], 4, 4);
-                            let jets = g(42.0, 10.0) + itcz * 0.6 + storm * 0.5;
+                            // (+ 0.4: cirrus covers ~20-30 % of the globe outside the jets too, in patches)
+                            let jets = g(42.0, 10.0) + itcz * 0.6 + storm * 0.5 + 0.4;
                             let ci = ((streak + 0.2) * 2.0 * jets).clamp(0.0, 1.0);
                             let o = x * 4;
                             row[o] = (cov * 255.0) as u8;
@@ -922,7 +923,10 @@ float cloud_density(vec3 p, float fp) {
     // up to 9-10 km (~30 000 ft). Growth comes from the same noise that clumps the
     // field, so the tall ones rise out of the big clusters. Stratocumulus stays flat.
     float conv = smoothstep(0.08, 0.4, ty) * smoothstep(0.08, 0.3, cov);
-    float grow = smoothstep(0.42, 0.82, med * 0.45 + cluster * 0.55 + 0.35 * (cell - 0.5));
+    // life cycle: a cumulus grows, towers and collapses again within an hour or so;
+    // a slowly drifting noise in time makes cells rise and decay rather than sit frozen
+    float life = noise3(bf / 35.0 + vec3(0.0, 0.0, atm_cl.x / 5400.0)).r;
+    float grow = smoothstep(0.42, 0.82, med * 0.45 + cluster * 0.55 + 0.35 * (cell - 0.5) + 0.3 * (life - 0.5));
     float gtop = mix(4.0, CL_TOP - 1.3, grow * grow);
     top = max(top, mix(top, gtop, grow * conv));
     // cloud bases vary a few hundred metres from cloud to cloud and cluster to
@@ -1158,23 +1162,107 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
     return vec4(L, T);
 }
 
-// thin cirrus sheet: rgb luminance, a opacity
+// ridged noise: thin bright threads where the noise crosses its middle value
+float ridge(float n) { return 1.0 - abs(2.0 * n - 1.0); }
+
+// thin cirrus sheet: rgb luminance, a opacity.
+// Real cirrus is ice falling out of small generating heads and being drawn into long
+// fibres by the wind shear: hooked "mares' tails" (uncinus), parallel threads
+// (fibratus), dense tufts (spissatus), a milky veil where it's widespread
+// (cirrostratus) and now and then ripples of tiny cells (cirrocumulus).
 vec4 cirrus(vec3 ro, vec3 rd, float t) {
     vec3 p = ro + rd * t;
     vec3 bf = wind_pos(p);
     float c = weather_at(bf).b;
     if (c < 0.02) return vec4(0.0);
-    // streaky along the jets; fine fibres fade to their mean when sub-pixel
     float fp = t * atm_cl.y;
-    vec4 n = noise3(vec3(bf.x / 90.0, bf.y / 90.0, bf.z / 22.0));
-    float fib = 0.5;
-    if (fp < 1.5) fib = mix(noise3(vec3(bf.x / 25.0, bf.y / 25.0, bf.z / 6.0)).g, 0.5, smoothstep(0.3, 1.5, fp));
-    float d = soft_ramp(n.r * 0.7 + fib * 0.5, 1.15 - c, 1.55 - c, 0.25 * smoothstep(0.3, 1.5, fp)) * 0.5;
-    if (d <= 0.0) return vec4(0.0);
+    float tm = atm_cl.x;
+    // a local frame along the upper wind (west to east) and across it
+    vec3 nn = normalize(bf);
+    vec3 east = normalize(cross(vec3(0.0, 0.0, 1.0), nn) + vec3(1e-4, 0.0, 0.0));
+    vec3 north = cross(nn, east);
+    float u = dot(bf, east), v = dot(bf, north);
+    // patches of cirrus ~100-300 km, slowly evolving
+    vec4 big = noise3(vec3(u / 160.0, v / 110.0, tm * 2e-5));
+    // warp: the fibres curl and hook where the generating heads sit
+    vec4 wp = noise3(vec3(u / 40.0, v / 18.0, 3.7 + tm * 4e-5));
+    float uw = u + (wp.r - 0.5) * 30.0;
+    float vw = v + (wp.g - 0.5) * 12.0;
+    // the hook: each streak bends across the wind toward its head
+    vw += 6.0 * (wp.a - 0.5) * (wp.r - 0.5) * 4.0;
+    // fibres: strongly stretched along the wind, ridged so they read as threads
+    float f1 = 0.5, f2 = 0.5;
+    float lod1 = smoothstep(0.4, 2.0, fp), lod2 = smoothstep(0.1, 0.6, fp);
+    if (lod1 < 1.0) f1 = mix(ridge(noise3(vec3(uw / 45.0, vw / 3.0, 1.3)).r), 0.5, lod1);
+    if (lod2 < 1.0) f2 = mix(ridge(noise3(vec3(uw / 14.0, vw / 0.9, 5.1)).g), 0.5, lod2);
+    float fib = f1 * 0.6 + f2 * 0.4;
+    // where it's sparse: separate wisps; where it's widespread: a veil with threads in it
+    float cover = c * (0.55 + 0.9 * big.r) - 0.15;
+    float wisps = soft_ramp(big.g * 0.35 + fib * 0.75, 1.05 - cover * 0.7, 1.35 - cover * 0.7, 0.15 * lod1);
+    float veil = smoothstep(0.55, 0.95, cover) * (0.25 + 0.2 * fib);
+    float d = max(wisps * (0.35 + 0.4 * fib), veil);
+    // cirrocumulus: patches of tiny rippled cells
+    float ccp = smoothstep(0.62, 0.8, big.b) * smoothstep(0.2, 0.5, c);
+    if (ccp > 0.0 && fp < 1.0) {
+        float rip = 0.5 + 0.5 * sin(v * 6.0 + 3.0 * wp.r);
+        float cc = noise3(vec3(u / 0.9, v / 0.6, 9.0)).r * 0.6 + rip * 0.4;
+        d = max(d, ccp * smoothstep(0.55, 0.75, cc) * 0.5 * (1.0 - smoothstep(0.3, 1.0, fp)));
+    }
+    d = clamp(d, 0.0, 0.85);
+    if (d <= 0.003) return vec4(0.0);
     float nu = dot(rd, atm_sun.xyz);
     vec3 sunc = sun_trans(p) * E_SUN;
     float day = smoothstep(-0.12, 0.3, dot(normalize(p), atm_sun.xyz)) * atm_sun.w;
+    // ice: strongly forward scattering, bright and white, faintly blue-lit from the sky
     vec3 col = sunc * (phase_hg(nu, 0.6) * 0.7 + 0.08) * 3.0 + vec3(0.32, 0.5, 0.95) * day * E_SUN * 0.03;
+    return vec4(col * d, d);
+}
+
+// altocumulus / altostratus: a thin mid-level sheet (~4-5 km) of small rounded
+// cells, often in rows across the wind ("mackerel sky"), in patches ahead of
+// fronts and in unsettled weather. From below the cells are grey in the middle
+// with bright, thin edges; from above they're white.
+const float AC_ALT = 4.6;
+vec4 altocumulus(vec3 ro, vec3 rd, float t) {
+    vec3 p = ro + rd * t;
+    vec3 bf = wind_pos(p);
+    vec4 w = weather_at(bf);
+    float tm = atm_cl.x;
+    vec3 nn = normalize(bf);
+    vec3 east = normalize(cross(vec3(0.0, 0.0, 1.0), nn) + vec3(1e-4, 0.0, 0.0));
+    vec3 north = cross(nn, east);
+    float u = dot(bf, east), v = dot(bf, north);
+    // where: ahead of / around fronts and in the mid-latitudes' unsettled air, as
+    // patches 30-200 km across; rarely in the dry subtropics
+    vec4 pn = noise3(vec3(u / 120.0, v / 90.0, 7.0 + tm * 3e-5));
+    float amt = clamp(w.a * 1.3 + 0.35 * w.g * w.r + 0.3, 0.0, 1.0) * smoothstep(0.5, 0.78, pn.r + 0.25 * w.a);
+    if (amt < 0.02) return vec4(0.0);
+    float fp = t * atm_cl.y;
+    // cells ~1-2 km, in rows across the wind where the shear is right
+    float rows = smoothstep(0.4, 0.7, pn.g);
+    vec4 wp = noise3(vec3(u / 25.0, v / 25.0, 2.0));
+    float uw = u + (wp.r - 0.5) * 8.0, vw = v + (wp.g - 0.5) * 8.0;
+    float lod = smoothstep(0.15, 1.2, fp);
+    float cell = 0.5;
+    if (lod < 1.0) {
+        float n1 = noise3(vec3(uw / 1.6, vw / 1.6, 4.0 + tm * 1e-4)).r;
+        float n2 = noise3(vec3(uw / 0.6, vw / 0.6, 1.0)).g;
+        float rip = 0.5 + 0.5 * sin(uw * 3.2 + 2.5 * wp.b);
+        cell = mix(mix(n1 * 0.75 + n2 * 0.25, n1 * 0.45 + rip * 0.45 + n2 * 0.1, rows), 0.5, lod);
+    }
+    float d = soft_ramp(cell, 1.0 - amt * 0.55, 1.25 - amt * 0.55, 0.22 * lod);
+    // widespread: merges into a grey altostratus sheet
+    d = max(d, smoothstep(0.7, 1.0, amt) * 0.6);
+    d = clamp(d * 0.9, 0.0, 0.92);
+    if (d <= 0.003) return vec4(0.0);
+    bool below = length(ro) < atm_a.x + AC_ALT;
+    float nu = dot(rd, atm_sun.xyz);
+    vec3 sunc = sun_trans(p) * E_SUN;
+    float day = smoothstep(-0.12, 0.3, dot(normalize(p), atm_sun.xyz)) * atm_sun.w;
+    // thick cell centres block the sun seen from below; thin edges glow
+    float thick = d * d;
+    float lit = below ? (exp(-thick * 3.0) * (phase_hg(nu, 0.6) * 0.8 + 0.15) + 0.22) : (phase_hg(nu, 0.3) + 0.35);
+    vec3 col = sunc * lit * 1.3 + vec3(0.32, 0.5, 0.95) * day * E_SUN * 0.03;
     return vec4(col * d, d);
 }
 
@@ -1197,6 +1285,16 @@ vec4 cloud_layer(vec3 ro, vec3 rd, float tb, float jitter, out float tc) {
     float rc = length(ro);
     vec2 cs = cloud_span(ro, rd, tb);
     if (cs.y > cs.x) cl = march_clouds(ro, rd, cs.x, cs.y, jitter, tc);
+    // altocumulus (thin mid-level sheet): like the cirrus, layered by which side we're on
+    // (tall towers poke through it; the order is approximate there)
+    vec2 ac = sphere_hit(ro, rd, atm_a.x + AC_ALT);
+    float tac = rc < atm_a.x + AC_ALT ? ac.y : ac.x;
+    if (CL_KIND < 0.5 && tac > 0.0 && tac < tb && ac.x < 1e8) {
+        vec4 c = altocumulus(ro, rd, tac);
+        if (rc < atm_a.x + AC_ALT) cl = vec4(cl.rgb + cl.a * c.rgb, cl.a * (1.0 - c.a));
+        else cl = vec4(c.rgb + (1.0 - c.a) * cl.rgb, cl.a * (1.0 - c.a));
+        if (cl.a > 0.98) tc = tac;
+    }
     // cirrus: behind the cumulus from below, in front of it from above
     vec2 ci = sphere_hit(ro, rd, atm_a.x + CI_ALT);
     float tci = rc < atm_a.x + CI_ALT ? ci.y : ci.x;
