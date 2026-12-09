@@ -853,8 +853,10 @@ float tc_outflow(vec3 bf) {
         // (one octave, coarse: a finer second one aliased into speckle from orbit)
         // (broad, soft fibres over a thin veil: at so * 3 on the 8-cell channel the ridges were
         // 1-2 px wide from 400 km and broke into speckle)
-        float sn = noise3(vec3(so * 0.8 + 0.6 * nz.a, log(max(x, 1.0)) * 0.35, float(i) * 1.7)).r;
-        float st = 0.35 + 1.1 * smoothstep(0.2, 0.45, sn);
+        // (thin and long: ~100 fibres around the storm, stretched along the spiral; on the
+        // 4-period channel at so * 0.8 they came out as round 40-80 px blotches)
+        float sn = noise3(vec3(so * 2.2 + 0.5 * nz.a, log(max(x, 1.0)) * 0.25, float(i) * 1.7)).g;
+        float st = 0.25 + 1.3 * ridge0(sn);
         // (out past the rain bands, which reach ~8 rm: inside them it was hidden under the deck)
         // (out to ~25-35 rm, ~1000 km, thinning with distance: ending at ~12 rm it only
         // whitened the outer band and left the open sea around the storm untouched)
@@ -1193,6 +1195,10 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
     // steps grow in proportion to distance (a constant size on screen): tens of
     // metres in the cloud just overhead, kilometres near the horizon or from orbit
     bool above = length(ro) > atm_a.x + CL_TOP;
+    // sun gain: brighter tops from above, rising with altitude (at 12 everywhere the
+    // 30 km view clipped into a flat white plateau, while from orbit the brightest tops
+    // still fell short of the clip at 225-240)
+    float sgain = above ? mix(9.0, 14.0, smoothstep(40.0, 300.0, length(ro) - atm_a.x)) : 8.0;
     // from above, where the weather holds only low cloud (no fronts, no towers),
     // start at the top of the low clouds instead of the shell top: the steps then
     // go to the cumulus themselves (finer, less noisy) rather than to empty air
@@ -1270,7 +1276,7 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
                     // distant bases drew straight dark streaks along the horizon
                     * (1.0 + 2.0 * smoothstep(15.0, 70.0, t) * float(!above));
             // (sunlit tops of real cumulus sit at the white point: 245-255 in a photo)
-            vec3 S = sunc * ms * powder * (above ? 12.0 : 8.0) + amb;   // (from above x12: at 8 the tops never reached the clip; 14 clipped 5% at 30 km)
+            vec3 S = sunc * ms * powder * sgain + amb;
             float tr = exp(-ext * dt);
             float w = T * (1.0 - tr);
             // aerial perspective between where the ray entered the cloud layer and this
@@ -1375,7 +1381,7 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     float bumps = noise3(vec3(u / 18.0, v / 18.0, 6.1)).r;
     d = max(d, canopy * (0.5 + 0.25 * fib + 0.25 * bumps));
     // (not times fib: its ~0.5 km threads are sub-pixel from orbit and speckled the sheet)
-    d = max(d, clamp(ofl, 0.0, 1.2) * 0.3);
+    d = max(d, clamp(ofl, 0.0, 1.0) * 0.24);   // (0.3: its brightest 1% was +72 over the sea)
     d = clamp(d, 0.0, 0.95);
     if (d <= 0.003) return vec4(0.0);
     float nu = dot(rd, atm_sun.xyz);
