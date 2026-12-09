@@ -1092,7 +1092,9 @@ float cloud_density(vec3 p, float fp) {
         float er = clamp(remap(d, df * 0.55, 1.0, 0.0, 1.0), 0.0, 1.0);
         // (a soft rim: real cumulus edges are fuzzy wisps, and a razor-thin ramp
         // aliased into stair-steps at reduced cloud resolution)
-        er = smoothstep(0.0, 0.3, er);   // smooth, rounded surfaces (like a subdivided mesh), no crumbs
+        // (0.18: at 0.3 the rims faded over several pixels from 8-30 km, edge sharpness
+        // ~0.01 against ~0.03 in photos)
+        er = smoothstep(0.0, 0.18, er);   // smooth, rounded surfaces (like a subdivided mesh), no crumbs
         // resolved up close, a cumulus is far denser than its area average:
         // sharp edges and bright, solid-looking domes instead of soft smoke
         d = mix(er * 2.2, d * 0.82, fd);
