@@ -770,12 +770,12 @@ vec4 weather_at(vec3 bf) {
         // log-spiral rain bands wound inward to the eyewall, broken up by noise
         float s = rot + 2.4 * log(max(x, 0.6));
         vec4 nz = noise3(bf / 60.0 + vec3(float(i) * 7.0, 0.0, atm_cl.x * 1e-5));
-        float band = pow(0.5 + 0.5 * cos(2.0 * s + 3.5 * (nz.r - 0.5)), 1.3);
-        band *= smoothstep(1.3, 2.5, x) * (1.0 - smoothstep(9.0, 20.0, x)) * smoothstep(0.2, 0.6, nz.g + 0.25);
+        float band = pow(0.5 + 0.5 * cos(2.0 * s + 2.0 * (nz.r - 0.5)), 0.9);
+        band *= smoothstep(1.0, 2.0, x) * (1.0 - smoothstep(10.0, 22.0, x)) * smoothstep(0.1, 0.5, nz.g + 0.3);
         // eyewall: a ring of the deepest towers; central dense overcast inside ~4 rm
         float wall = exp(-pow((x - 1.0) / 0.38, 2.0));
         float cdo = 1.0 - smoothstep(2.0, 4.5 + 1.5 * nz.b, x);
-        float eye = 1.0 - smoothstep(0.45, 0.8, x);
+        float eye = 1.0 - smoothstep(0.55, 0.95, x);
         float k = tc.w;
         float cov = max(max(wall, cdo * 0.97), band * 0.95) * k;
         // cirrus outflow: a wide shield, frayed into streaks curling the other way
@@ -790,10 +790,11 @@ vec4 weather_at(vec3 bf) {
         w.g = mix(w.g, 0.97, clamp(max(wall, band * (1.0 - cdo)) * k, 0.0, 1.0));
         w.g = mix(w.g, 0.62, clamp(cdo * (1.0 - wall) * k, 0.0, 1.0));
         // cirrus above 1 = a solid canopy (the CDO seen from above), see cirrus()
-        w.b = max(w.b, ci) + (1.0 - smoothstep(3.0, 6.5 + 2.0 * nz.b, x)) * k * (1.0 - eye);
-        w.a = max(w.a, cdo * 0.85 * k + band * 0.35 * k);
+        w.b = max(w.b, ci) + max(1.0 - smoothstep(3.0, 6.5 + 2.0 * nz.b, x), band * 0.7) * k * (1.0 - eye);
+        w.a = max(w.a, cdo * 0.85 * k + band * 0.8 * k);
         // the eye: clear (only low cloud debris), down to the sea
-        w *= vec4(1.0 - 0.92 * eye, 1.0, 1.0 - eye, 1.0 - eye);
+        // (a floor of low stratocumulus: from orbit a real eye is grey-blue, not black sea)
+        w = mix(w, vec4(0.45, 0.05, 0.0, 0.0), eye);
     }
     return w;
 }
@@ -1255,17 +1256,21 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     float vw = v + (wp.g - 0.5) * 12.0;
     // the hook: each streak bends across the wind toward its head
     vw += 6.0 * (wp.a - 0.5) * (wp.r - 0.5) * 4.0;
-    // fibres: strongly stretched along the wind, ridged so they read as threads
+    // fibres on three scales, strongly stretched along the wind and ridged so they
+    // read as threads: ~8 km strands (resolved even from orbit), ~3 km and ~1 km
+    // threads up close. A real cirrus sheet is faint (optical depth ~0.03-0.3):
+    // from orbit it only lightens the sea a little, in fibrous streaks.
+    float f0 = ridge(noise3(vec3(uw / 140.0, vw / 9.0, 2.7)).b);
     float f1 = 0.5, f2 = 0.5;
     float lod1 = smoothstep(0.4, 2.0, fp), lod2 = smoothstep(0.1, 0.6, fp);
     if (lod1 < 1.0) f1 = mix(ridge(noise3(vec3(uw / 45.0, vw / 3.0, 1.3)).r), 0.5, lod1);
     if (lod2 < 1.0) f2 = mix(ridge(noise3(vec3(uw / 14.0, vw / 0.9, 5.1)).g), 0.5, lod2);
-    float fib = f1 * 0.6 + f2 * 0.4;
+    float fib = f0 * 0.45 + f1 * 0.35 + f2 * 0.2;
     // where it's sparse: separate wisps; where it's widespread: a veil with threads in it
     float cover = c * (0.55 + 0.9 * big.r) - 0.15;
-    float wisps = soft_ramp(big.g * 0.35 + fib * 0.75, 1.05 - cover * 0.7, 1.35 - cover * 0.7, 0.15 * lod1);
-    float veil = smoothstep(0.55, 0.95, cover) * (0.25 + 0.2 * fib);
-    float d = max(wisps * (0.35 + 0.4 * fib), veil);
+    float wisps = soft_ramp(big.g * 0.3 + fib * 0.8, 1.0 - cover * 0.6, 1.3 - cover * 0.6, 0.12 + 0.1 * lod1);
+    float veil = smoothstep(0.6, 1.0, cover) * (0.06 + 0.12 * fib);
+    float d = max(wisps * (0.08 + 0.3 * fib * fib), veil);
     // cirrocumulus: patches of tiny rippled cells
     float ccp = smoothstep(0.62, 0.8, big.b) * smoothstep(0.2, 0.5, c);
     if (ccp > 0.0 && fp < 1.0) {
@@ -1273,7 +1278,9 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
         float cc = noise3(vec3(u / 0.9, v / 0.6, 9.0)).r * 0.6 + rip * 0.4;
         d = max(d, ccp * smoothstep(0.55, 0.75, cc) * 0.5 * (1.0 - smoothstep(0.3, 1.0, fp)));
     }
-    d = max(d, canopy * (0.75 + 0.2 * fib));
+    // a cyclone's canopy: thick, but striated by the outflow and lumpy over the towers
+    float bumps = noise3(vec3(u / 18.0, v / 18.0, 6.1)).r;
+    d = max(d, canopy * (0.5 + 0.25 * fib + 0.25 * bumps));
     d = clamp(d, 0.0, 0.95);
     if (d <= 0.003) return vec4(0.0);
     float nu = dot(rd, atm_sun.xyz);
@@ -1718,7 +1725,9 @@ void main() {
     // light spatial denoise everywhere: the lone fresh sample carries the march's
     // jitter noise; a little of the 3x3 mean removes the speckle without blurring
     // edges much (the history then averages the rest over frames)
-    own = mix(own, blur, 0.3);
+    // (edge-aware: only where this sample agrees with its surroundings; across a
+    // cloud's rim it kept the edges soft)
+    own = mix(own, blur, 0.3 * (1.0 - smoothstep(0.03, 0.12, abs(own.a - blur.a))));
     vec4 up = upsample(px, ground);
     if (up.a < 0.0) up = blur;
     vec4 outc = fresh ? own : up;
