@@ -768,13 +768,18 @@ vec4 weather_at(vec3 bf) {
         float spin = tc.x < 0.0 ? -1.0 : 1.0;
         float rot = th * spin + atm_cl.x * 2e-5;
         // log-spiral rain bands wound inward to the eyewall, broken up by noise
+        // an asymmetric shield: the storm reaches further out on one side
+        x *= 1.0 / (1.0 + 0.3 * cos(th - 1.3 + float(i)));
         float s = rot + 2.4 * log(max(x, 0.6));
         vec4 nz = noise3(bf / 60.0 + vec3(float(i) * 7.0, 0.0, atm_cl.x * 1e-5));
-        float band = pow(0.5 + 0.5 * cos(2.0 * s + 2.0 * (nz.r - 0.5)), 0.9);
+        // main arms: width varies along each arm; secondary arms wound at another pitch
+        float band = pow(0.5 + 0.5 * cos(2.0 * s + 2.0 * (nz.r - 0.5)), mix(0.5, 2.2, nz.b));
+        float s2 = rot + 1.6 * log(max(x, 0.6)) + 1.7;
+        band = max(band, 0.65 * pow(0.5 + 0.5 * cos(3.0 * s2 + 3.0 * (nz.a - 0.5)), 2.0));
         band *= smoothstep(1.0, 2.0, x) * (1.0 - smoothstep(10.0, 22.0, x)) * smoothstep(0.1, 0.5, nz.g + 0.3);
         // eyewall: a ring of the deepest towers; central dense overcast inside ~4 rm
         float wall = exp(-pow((x - 1.0) / 0.38, 2.0));
-        float cdo = 1.0 - smoothstep(2.0, 4.5 + 1.5 * nz.b, x);
+        float cdo = 1.0 - smoothstep(2.5, 5.5 + 2.0 * nz.b, x);
         float eye = 1.0 - smoothstep(0.55, 0.95, x);
         float k = tc.w;
         float cov = max(max(wall, cdo * 0.97), band * 0.95) * k;
@@ -791,10 +796,11 @@ vec4 weather_at(vec3 bf) {
         w.g = mix(w.g, 0.62, clamp(cdo * (1.0 - wall) * k, 0.0, 1.0));
         // cirrus above 1 = a solid canopy (the CDO seen from above), see cirrus()
         w.b = max(w.b, ci) + max(1.0 - smoothstep(3.0, 6.5 + 2.0 * nz.b, x), band * 0.7) * k * (1.0 - eye);
-        w.a = max(w.a, cdo * 0.85 * k + band * 0.8 * k);
+        // (+ a stratiform base between the bands: a clear moat made the storm a donut)
+        w.a = max(w.a, cdo * 0.85 * k + band * 0.8 * k + 0.35 * k * (1.0 - smoothstep(4.0, 12.0, x)));
         // the eye: clear (only low cloud debris), down to the sea
         // (a floor of low stratocumulus: from orbit a real eye is grey-blue, not black sea)
-        w = mix(w, vec4(0.45, 0.05, 0.0, 0.0), eye);
+        w = mix(w, vec4(0.22, 0.05, 0.0, 0.0), eye);
     }
     return w;
 }
@@ -1273,7 +1279,8 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     float cover = c * (0.55 + 0.9 * big.r) - 0.15;
     float wisps = soft_ramp(big.g * 0.3 + fib * 0.8, 1.0 - cover * 0.6, 1.3 - cover * 0.6, 0.12 + 0.1 * lod1);
     float veil = smoothstep(0.6, 1.0, cover) * (0.06 + 0.12 * fib);
-    float d = max(wisps * (0.08 + 0.3 * fib * fib), veil);
+    // (contrast between filaments: at fib^2 the veil came out flat to +-2 from orbit)
+    float d = max(wisps * (0.03 + 0.55 * fib * fib * fib), veil * (0.4 + 1.2 * f0 * f0));
     // break the strands up along their length (patches 50-100 km): unbroken they ran
     // across a whole orbital view like searchlight beams
     d *= smoothstep(0.3, 0.7, noise3(vec3(uw / 70.0, vw / 30.0, 4.4)).g + 0.15 * (big.r - 0.5));
