@@ -1056,7 +1056,9 @@ float cloud_density(vec3 p, float fp) {
     }
     if (d <= 0.0) return 0.0;
     // ~300 m detail: wispy bases, billowy tops; fades out when sub-pixel
-    float fd = smoothstep(0.06, 0.4, fp);
+    // (kept to ~0.15-0.8 km pixels: fading it at 0.06 left cumulus seen from 20-50 km as
+    // flat white cotton blobs with no lit domes or shaded crevices)
+    float fd = smoothstep(0.15, 0.8, fp);
     if (fd < 1.0) {
         vec4 n = noise3x(bf + vec3(0.0, 0.0, atm_cl.x * 4e-5), 2.0, 1.0);
         float df = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
