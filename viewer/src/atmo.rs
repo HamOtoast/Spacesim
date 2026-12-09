@@ -1087,6 +1087,11 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
         // (from below, a distant cloud's side is a surface, not a stretched footprint)
         float graze = above ? abs(dot(rd, normalize(p))) : 1.0;
         float fp = t * atm_cl.y / sqrt(clamp(graze, 0.03, 1.0));
+        // detail finer than the step along the ray can't be sampled: one step lands
+        // in a lobe, the next in a gap, and every pixel draws a different pattern
+        // (a grainy, pixelated speckle across distant cloud banks). Smooth the
+        // detail to what the steps can resolve.
+        fp = max(fp, dt * 0.12);
         float d = cloud_density(p, fp);
         if (d > 0.0) {
             vec3 alb = cl_alb;
@@ -1522,6 +1527,10 @@ void main() {
     // there, take the neighbourhood mean instead of the lone fresh sample
     float flat_ = 1.0 - smoothstep(0.004, 0.03, sd.a);
     own = mix(own, mean, 0.8 * flat_);
+    // light spatial denoise everywhere: the lone fresh sample carries the march's
+    // jitter noise; a little of the 3x3 mean removes the speckle without blurring
+    // edges much (the history then averages the rest over frames)
+    own = mix(own, mean, 0.3);
     vec4 up = upsample(px, ground);
     if (up.a < 0.0) up = mean;
     vec4 outc = fresh ? own : up;
@@ -1900,7 +1909,9 @@ impl Atmospheres {
             let jump = ((h.cam[0] - cam[0]).powi(2) + (h.cam[1] - cam[1]).powi(2) + (h.cam[2] - cam[2]).powi(2)).sqrt();
             let dt = (time - h.time).abs();
             if h.body == id.0 && jump < 30.0 && dt < 600.0 {
-                weight = if dt > 20.0 { 0.8 } else if dt > 2.0 { 0.5 } else { 0.3 };
+                // (0.12 when steady: ~8 jittered frames averaged per pixel, as production
+                // volumetric clouds do; at 0.3 the march's per-pixel grain stayed visible)
+                weight = if dt > 20.0 { 0.8 } else if dt > 2.0 { 0.5 } else if jump > 0.5 { 0.25 } else { 0.12 };
                 pcam = [h.cam[0], h.cam[1], h.cam[2], 1.0];
                 (pf, pr, pu) = (h.f, h.r, h.u);
             }
