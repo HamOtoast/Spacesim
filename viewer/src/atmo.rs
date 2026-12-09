@@ -789,7 +789,7 @@ vec4 weather_at(vec3 bf) {
         // eyewall: a ring of the deepest towers; central dense overcast inside ~4 rm
         float wall = exp(-pow((x - 1.0) / 0.38, 2.0));
         float cdo = 1.0 - smoothstep(2.5, 5.5 + 2.0 * nz.b, x);
-        float eye = 1.0 - smoothstep(0.55, 0.95, x);
+        float eye = 1.0 - smoothstep(0.45, 1.05, x);   // (a soft wall: 0.55-0.95 read as a pasted-on coin from 4000 km)
         float k = tc.w;
         float cov = max(max(wall, cdo * 0.97), band * 0.95) * k;
         // cirrus outflow: a wide shield, frayed into streaks curling the other way
@@ -804,21 +804,46 @@ vec4 weather_at(vec3 bf) {
         w.g = mix(w.g, 0.97, clamp(max(wall, band * (1.0 - cdo)) * k, 0.0, 1.0));
         w.g = mix(w.g, 0.62, clamp(cdo * (1.0 - wall) * k, 0.0, 1.0));
         // cirrus above 1 = a solid canopy (the CDO seen from above), see cirrus()
-        // (+ the outflow: thin cirrus combed into fine curved streaks out to ~150-250 km.
-        // It raises the ordinary cirrus coverage, so it frays into separate wisps like the
-        // real thing; fed into the canopy channel it came out a uniform milky sheet ending
-        // in a smooth arc)
-        float outf = smoothstep(2.5, 4.5, x) * (1.0 - smoothstep(4.5, 7.0 + 4.0 * nz.r, x))
-            * pow(0.5 + 0.5 * cos(40.0 * so + 6.0 * nz.a), 2.0);
-        w.b = max(max(w.b, ci), 0.9 * outf * k)
+        w.b = max(w.b, ci)
             + max(1.0 - smoothstep(3.0, 6.5 + 2.0 * nz.b, x), band * 0.7) * k * (1.0 - eye);
         // (+ a stratiform base between the bands: a clear moat made the storm a donut)
         w.a = max(w.a, cdo * 0.85 * k + band * 0.8 * k + 0.35 * k * (1.0 - smoothstep(4.0, 12.0, x)));
         // the eye: clear (only low cloud debris), down to the sea
         // (a floor of low stratocumulus: from orbit a real eye is grey-blue, not black sea)
-        w = mix(w, vec4(0.05, 0.05, 0.0, 0.0), eye);
+        w = mix(w, vec4(0.04 + 0.25 * smoothstep(0.55, 0.8, nz.g), 0.05, 0.0, 0.0), eye);
     }
     return w;
+}
+
+// a cyclone's outflow cirrus at bf: thin ice combed into fine curved streaks spiralling
+// out (against the low-level bands) to ~150-300 km, fraying at its edge. Drawn as its
+// own sheet in cirrus(): raising the ordinary cirrus coverage there let almost none
+// of it through the wisps' threshold.
+float tc_outflow(vec3 bf) {
+    vec3 n = normalize(bf);
+    float o = 0.0;
+    for (int i = 0; i < 3; i++) {
+        vec4 tc = tc_def(i);
+        float la = radians(tc.x), lo = radians(tc.y);
+        vec3 c = vec3(cos(la) * cos(lo), cos(la) * sin(lo), sin(la));
+        float cd = dot(n, c);
+        if (cd < 0.99) continue;
+        float x = acos(clamp(cd, -1.0, 1.0)) * atm_a.x / tc.z;
+        vec3 e1 = normalize(cross(vec3(0.0, 0.0, 1.0), c));
+        vec3 e2 = cross(c, e1);
+        float th = atan(dot(n, e2), dot(n, e1));
+        float spin = tc.x < 0.0 ? -1.0 : 1.0;
+        float rot = th * spin + atm_cl.x * 2e-5;
+        x *= 1.0 / (1.0 + 0.3 * cos(th - 1.3 + float(i)));
+        vec4 nz = noise3(bf / 60.0 + vec3(float(i) * 7.0, 0.0, atm_cl.x * 1e-5));
+        vec4 nf = noise3(bf / 14.0 + vec3(float(i) * 3.0, 1.0, 0.0));
+        float so = -rot + 1.2 * log(max(x, 1.0));
+        // streaks ~15-30 km apart, broken along their length; the outer edge wanders
+        float st = pow(0.5 + 0.5 * cos(40.0 * so + 6.0 * nz.a + 3.0 * (nf.g - 0.47)), 2.0);
+        float ring = smoothstep(2.0, 3.5, x) * (1.0 - smoothstep(4.0, 7.0 + 5.0 * nz.r + 3.0 * (nf.b - 0.47), x));
+        o = max(o, ring * st * smoothstep(0.25, 0.6, nf.r + 0.2) * tc.w);
+    }
+    return o;
 }
 
 // Expected value of clamp((x - e0) / (e1 - e0)) when x is spread uniformly over ±spread:
@@ -1273,7 +1298,8 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     vec3 p = ro + rd * t;
     vec3 bf = wind_pos(p);
     float c = weather_at(bf).b;
-    if (c < 0.02) return vec4(0.0);
+    float ofl = tc_outflow(bf);
+    if (c < 0.02 && ofl < 0.005) return vec4(0.0);
     // > 1: a cyclone's dense canopy, a solid sheet of ice cloud
     float canopy = clamp(c - 1.0, 0.0, 1.0);
     c = min(c, 1.0);
@@ -1336,6 +1362,7 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     // a cyclone's canopy: thick, but striated by the outflow and lumpy over the towers
     float bumps = noise3(vec3(u / 18.0, v / 18.0, 6.1)).r;
     d = max(d, canopy * (0.5 + 0.25 * fib + 0.25 * bumps));
+    d = max(d, ofl * 0.4 * (0.6 + 0.6 * fib));
     d = clamp(d, 0.0, 0.95);
     if (d <= 0.003) return vec4(0.0);
     float nu = dot(rd, atm_sun.xyz);
