@@ -770,8 +770,8 @@ vec4 weather_at(vec3 bf) {
         // log-spiral rain bands wound inward to the eyewall, broken up by noise
         float s = rot + 2.4 * log(max(x, 0.6));
         vec4 nz = noise3(bf / 60.0 + vec3(float(i) * 7.0, 0.0, atm_cl.x * 1e-5));
-        float band = pow(0.5 + 0.5 * cos(3.0 * s + 2.0 * (nz.r - 0.5)), 2.5);
-        band *= smoothstep(1.3, 2.5, x) * (1.0 - smoothstep(9.0, 20.0, x)) * (0.6 + 0.6 * nz.g);
+        float band = pow(0.5 + 0.5 * cos(2.0 * s + 3.5 * (nz.r - 0.5)), 1.3);
+        band *= smoothstep(1.3, 2.5, x) * (1.0 - smoothstep(9.0, 20.0, x)) * smoothstep(0.2, 0.6, nz.g + 0.25);
         // eyewall: a ring of the deepest towers; central dense overcast inside ~4 rm
         float wall = exp(-pow((x - 1.0) / 0.38, 2.0));
         float cdo = 1.0 - smoothstep(2.0, 4.5 + 1.5 * nz.b, x);
@@ -785,8 +785,12 @@ vec4 weather_at(vec3 bf) {
         float ci = clamp(shield, 0.0, 1.0) * k;
         float wt = clamp(max(cov, ci), 0.0, 1.0);
         w.r = max(w.r * (1.0 - 0.5 * wt), cov);
-        w.g = mix(w.g, 0.97, clamp(max(wall, max(cdo, band)) * k, 0.0, 1.0));
-        w.b = max(w.b, ci);
+        // (the eyewall and bands are cumulonimbus; under the canopy the overcast is a
+        // solid mass, not scattered towers)
+        w.g = mix(w.g, 0.97, clamp(max(wall, band * (1.0 - cdo)) * k, 0.0, 1.0));
+        w.g = mix(w.g, 0.62, clamp(cdo * (1.0 - wall) * k, 0.0, 1.0));
+        // cirrus above 1 = a solid canopy (the CDO seen from above), see cirrus()
+        w.b = max(w.b, ci) + (1.0 - smoothstep(3.0, 6.5 + 2.0 * nz.b, x)) * k * (1.0 - eye);
         w.a = max(w.a, cdo * 0.85 * k + band * 0.35 * k);
         // the eye: clear (only low cloud debris), down to the sea
         w *= vec4(1.0 - 0.92 * eye, 1.0, 1.0 - eye, 1.0 - eye);
@@ -1233,6 +1237,9 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     vec3 bf = wind_pos(p);
     float c = weather_at(bf).b;
     if (c < 0.02) return vec4(0.0);
+    // > 1: a cyclone's dense canopy, a solid sheet of ice cloud
+    float canopy = clamp(c - 1.0, 0.0, 1.0);
+    c = min(c, 1.0);
     float fp = t * atm_cl.y;
     float tm = atm_cl.x;
     // a local frame along the upper wind (west to east) and across it
@@ -1266,7 +1273,8 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
         float cc = noise3(vec3(u / 0.9, v / 0.6, 9.0)).r * 0.6 + rip * 0.4;
         d = max(d, ccp * smoothstep(0.55, 0.75, cc) * 0.5 * (1.0 - smoothstep(0.3, 1.0, fp)));
     }
-    d = clamp(d, 0.0, 0.85);
+    d = max(d, canopy * (0.75 + 0.2 * fib));
+    d = clamp(d, 0.0, 0.95);
     if (d <= 0.003) return vec4(0.0);
     float nu = dot(rd, atm_sun.xyz);
     vec3 sunc = sun_trans(p) * E_SUN;
