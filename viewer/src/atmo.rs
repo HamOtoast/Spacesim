@@ -1194,7 +1194,7 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
             // tops: that contrast is what makes a cloud field look 3-D from above)
             // (floored: skylight reaches a tall tower's flanks and base from the side and below,
             // whatever the column of cloud between it and the sun; unfloored they went black)
-            vec3 amb = (sky * (0.3 + 0.7 * hn) + vec3(0.2) * (1.0 - hn) * 0.3) * day * E_SUN * 0.02 * max(exp(-od * 0.12), 0.3)
+            vec3 amb = (sky * (0.3 + 0.35 * hn) + vec3(0.2) * (1.0 - hn) * 0.3) * day * E_SUN * 0.02 * max(exp(-od * 0.12), 0.3)
                 // light bounced off the ground and the cloud field lights the bases grey, not black
                 + vec3(0.85, 0.88, 0.92) * day * E_SUN * 0.005 * (1.0 - hn)
                     // seen edge-on from far away, a field's bases blend with the lit flanks
