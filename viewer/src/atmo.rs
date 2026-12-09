@@ -986,17 +986,19 @@ float cloud_density(vec3 p, float fp) {
         float df = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
         // ~60 m curls on edges seen up close (from the ground or a plane)
         float ff = smoothstep(0.004, 0.03, fp);
-        if (ff < 1.0) df = mix(df * 0.75 + noise3(bf / 0.55 + vec3(atm_cl.x * 1e-4)).g * 0.25, df, ff);
+        if (ff < 1.0) df = mix(df * 0.88 + noise3(bf / 0.55 + vec3(atm_cl.x * 1e-4)).g * 0.12, df, ff);
         // wispy at the base, billowy (cauliflower) further up
         df = mix(df, 1.0 - df, clamp(hr * 4.0, 0.0, 1.0));
         // deep erosion: rounded lobes (Worley spheres) bitten out of the gradient,
         // then a narrow ramp so each lobe has a crisp, solid-looking surface
         // (erosion bites the rims only: a cloud's interior stays solid instead of
         // crumbling into a field of separate crumbs)
-        float er = clamp(remap(d, df * 0.65, 1.0, 0.0, 1.0), 0.0, 1.0);
+        // (df * 0.45: the noise only rounds off the surface into smooth lobes; deeper
+        // erosion punched blue-sky pinholes through the body that read as grain)
+        float er = clamp(remap(d, df * 0.45, 1.0, 0.0, 1.0), 0.0, 1.0);
         // (a soft rim: real cumulus edges are fuzzy wisps, and a razor-thin ramp
         // aliased into stair-steps at reduced cloud resolution)
-        er = smoothstep(0.0, 0.24, er);
+        er = smoothstep(0.0, 0.38, er);   // smooth, rounded surfaces (like a subdivided mesh), no crumbs
         // resolved up close, a cumulus is far denser than its area average:
         // sharp edges and bright, solid-looking domes instead of soft smoke
         d = mix(er * 2.2, d * 0.82, fd);
