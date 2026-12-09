@@ -928,7 +928,12 @@ float cloud_density(vec3 p, float fp) {
     // cloud bases vary a few hundred metres from cloud to cloud and cluster to
     // cluster (moisture and lift differ): at one exact height, distant bases merged
     // into a single ruler-straight dark line along the horizon
-    float bvar = 0.35 * (med - 0.5) + 0.25 * (cell - 0.5);
+    // (plus a 100-150 km term: far away the cells are averaged out, and the bases
+    // of a whole distant field still lined up into straight dark streaks)
+    // (offset up so it never dips under CL_BOT, where the layer's hard floor would
+    // cut every low base to one flat height again)
+    float bvar = max(0.6 + 0.35 * (med - 0.5) + 0.25 * (cell - 0.5) + 0.9 * (nd.b - 0.5) + 0.6 * (nc.a - 0.5), 0.0);
+    top = min(top + 0.7 * bvar, CL_TOP - 0.2);   // higher bases, higher tops: same depth
     float hr = (h - CL_BOT - bvar) / (top - CL_BOT - bvar);
     if (hr < 1.0 && cov > 0.02) {
         float sc = 1.0 - smoothstep(0.0, 0.35, ty);   // stratocumulus: flat lumpy deck
