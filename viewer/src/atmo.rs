@@ -508,7 +508,8 @@ fn weather_map(land: Option<&space_physics::terrain::Terrain>) -> Vec<u8> {
                             let conv = (itcz * 1.1 + 0.45 * fbm(p.map(|v| v * 9.0), 3, 3) + 0.25 * midlat * (1.0 - storm)).clamp(0.0, 1.0);
                             let ty = (0.3 + 0.95 * conv * (0.45 + 0.55 * cov) - 0.35 * deck - 0.15 * polar).clamp(0.0, 1.0);
                             // frontal stratiform bands: spiral arms of the storms and long zonal bands
-                            let band = fbm([p[0] * 3.0, p[1] * 3.0, p[2] * 16.0], 4, 6);
+                            // (meandering, like the jets: straight zonal bands had ruler-straight edges)
+                            let band = fbm([p[0] * 3.0, p[1] * 3.0, (p[2] + fbm(p.map(|v| v * 2.0), 3, 10) * 0.07) * 16.0], 4, 6);
                             let front = (((band + 0.15) * 2.5).clamp(0.0, 1.0) * (midlat * 0.8 + storm * 0.8)
                                 + storm * storm * 0.6)
                                 .clamp(0.0, 1.0);
@@ -1375,12 +1376,15 @@ vec4 altocumulus(vec3 ro, vec3 rd, float t) {
         cell = mix(mix(n1 * 0.75 + n2 * 0.25, n1 * 0.45 + rip * 0.45 + n2 * 0.1, rows), 0.4, lod);
     }
     // (cell noise rarely passes 0.7: at 1.0 - amt * 0.55 the sheet never showed in any view)
-    float d = soft_ramp(cell, 0.64 - amt * 0.3, 0.84 - amt * 0.3, 0.22 * lod);
+    // (at most ~45 % cells: at 0.64 - amt * 0.3 a front's full amt filled ~70 % and,
+    // unresolved from orbit, read as a smooth fog wedge along the front)
+    float d = soft_ramp(cell, 0.7 - amt * 0.2, 0.9 - amt * 0.2, 0.22 * lod);
     // widespread: merges into a grey altostratus sheet
     // (only on a front's warm side: everywhere amt ran high, as over the whole ITCZ,
     // it laid a grey sheet over the ocean)
-    d = max(d, smoothstep(0.7, 1.0, amt) * smoothstep(0.4, 0.8, w.a) * 0.6);
-    d = clamp(d * 0.9, 0.0, 0.92);
+    // (thin and lumpy: altostratus is a grey sheet the sun shows through, not a white deck)
+    d = max(d, smoothstep(0.7, 1.0, amt) * smoothstep(0.5, 0.9, w.a) * 0.3 * (0.6 + 0.8 * pn.b));
+    d = clamp(d * 0.7, 0.0, 0.85);
     if (d <= 0.003) return vec4(0.0);
     bool below = length(ro) < atm_a.x + AC_ALT;
     float nu = dot(rd, atm_sun.xyz);
