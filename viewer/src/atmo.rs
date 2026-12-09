@@ -849,8 +849,8 @@ float tc_outflow(vec3 bf) {
         // streaks ~15-30 km apart, broken along their length; the outer edge wanders
         // (irregular fibres: a ridged noise across the spiral, stretched along it; a pure
         // cosine drew evenly spaced zebra stripes)
-        float st = ridge(noise3(vec3(so * 5.0 + 2.0 * nz.a, log(max(x, 1.0)) * 1.5, float(i) * 1.7)).g) * 1.6
-            + 0.4 * ridge(noise3(vec3(so * 13.0, log(max(x, 1.0)) * 3.0, float(i) * 2.3 + 0.5)).b);
+        // (one octave, coarse: a finer second one aliased into speckle from orbit)
+        float st = ridge(noise3(vec3(so * 3.0 + 2.0 * nz.a, log(max(x, 1.0)) * 1.2, float(i) * 1.7)).g) * 1.8;
         // (out past the rain bands, which reach ~8 rm: inside them it was hidden under the deck)
         float ring = smoothstep(3.0, 6.0, x) * (1.0 - smoothstep(9.0, 15.0 + 8.0 * nz.r + 4.0 * (nf.b - 0.47), x));
         o = max(o, ring * st * smoothstep(0.25, 0.6, nf.r + 0.2) * tc.w);
