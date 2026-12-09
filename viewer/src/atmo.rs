@@ -1044,7 +1044,8 @@ float cloud_density(vec3 p, float fp) {
         float ftop = 4.6 + 2.6 * fr * n.g + 1.6 * (cell - 0.5) + 0.8 * (cluster - 0.5);
         float vp = smoothstep(base - 0.3, base + 0.4, h) * (1.0 - smoothstep(ftop - 0.9, ftop, h));
         float f = soft_ramp(st, 1.0 - fr * 0.75, 1.15 - fr * 0.75, spread * 0.6) * vp;
-        f *= mix(0.35 + 0.9 * cell, 0.8, fc) * 0.6;
+        // (thicker where the stratiform rain is heavy: a cyclone's bands are solid sheets)
+        f *= mix(0.35 + 0.9 * cell, 0.8, fc) * mix(0.6, 1.4, smoothstep(0.6, 1.0, fr));
         d = max(d, f);
     }
     if (d <= 0.0) return 0.0;
@@ -1252,8 +1253,10 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     vec4 big = noise3(vec3(u / 160.0, v / 110.0, tm * 2e-5));
     // warp: the fibres curl and hook where the generating heads sit
     vec4 wp = noise3(vec3(u / 40.0, v / 18.0, 3.7 + tm * 4e-5));
+    // (plus a 300-km meander: unwarped, the long strands ran ruler-straight across a whole view)
+    vec4 mw = noise3(vec3(u / 300.0, v / 300.0, 1.9));
     float uw = u + (wp.r - 0.5) * 30.0;
-    float vw = v + (wp.g - 0.5) * 12.0;
+    float vw = v + (wp.g - 0.5) * 12.0 + (mw.r - 0.5) * 90.0;
     // the hook: each streak bends across the wind toward its head
     vw += 6.0 * (wp.a - 0.5) * (wp.r - 0.5) * 4.0;
     // fibres on three scales, strongly stretched along the wind and ridged so they
