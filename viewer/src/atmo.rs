@@ -862,7 +862,9 @@ float tc_outflow(vec3 bf) {
         // whitened the outer band and left the open sea around the storm untouched)
         float ring = smoothstep(3.0, 6.0, x) * (1.0 - smoothstep(14.0, 26.0 + 10.0 * nz.r + 6.0 * (nf.b - 0.47), x));
         ring *= 1.0 - 0.55 * smoothstep(8.0, 24.0, x);
-        o = max(o, ring * st * smoothstep(0.25, 0.6, nf.r + 0.2) * tc.w);
+        // (a mild modulation: gated by smoothstep on this ~50 km noise it broke into round
+        // 40-80 px blotches, mottled altostratus rather than streaks)
+        o = max(o, ring * st * (0.65 + 0.7 * clamp(nf.r, 0.0, 0.5)) * tc.w);
     }
     return o;
 }
@@ -1381,7 +1383,7 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     float bumps = noise3(vec3(u / 18.0, v / 18.0, 6.1)).r;
     d = max(d, canopy * (0.5 + 0.25 * fib + 0.25 * bumps));
     // (not times fib: its ~0.5 km threads are sub-pixel from orbit and speckled the sheet)
-    d = max(d, clamp(ofl, 0.0, 1.0) * 0.24);   // (0.3: its brightest 1% was +72 over the sea)
+    d = max(d, clamp(ofl, 0.0, 1.0) * 0.18);   // (0.3: its brightest 1% was +72 over the sea)
     d = clamp(d, 0.0, 0.95);
     if (d <= 0.003) return vec4(0.0);
     float nu = dot(rd, atm_sun.xyz);
