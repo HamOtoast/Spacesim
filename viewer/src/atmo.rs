@@ -1367,7 +1367,8 @@ vec4 cirrus(vec3 ro, vec3 rd, float t) {
     // a cyclone's canopy: thick, but striated by the outflow and lumpy over the towers
     float bumps = noise3(vec3(u / 18.0, v / 18.0, 6.1)).r;
     d = max(d, canopy * (0.5 + 0.25 * fib + 0.25 * bumps));
-    d = max(d, clamp(ofl, 0.0, 1.2) * 0.3 * (0.6 + 0.6 * fib));
+    // (not times fib: its ~0.5 km threads are sub-pixel from orbit and speckled the sheet)
+    d = max(d, clamp(ofl, 0.0, 1.2) * 0.3);
     d = clamp(d, 0.0, 0.95);
     if (d <= 0.003) return vec4(0.0);
     float nu = dot(rd, atm_sun.xyz);
