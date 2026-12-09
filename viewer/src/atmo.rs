@@ -1732,7 +1732,9 @@ void main() {
             if (puv.x > 0.0 && puv.x < 1.0 && puv.y > 0.0 && puv.y < 1.0) {
                 vec4 h = history(puv, ground);
                 if (h.a >= 0.0) {
-                    if (n > 0.0) {
+                    // (no clipping once the camera has settled, rs.w < 0.03: the clip box comes from
+                    // this frame's noisy samples and yanked the history around every frame)
+                    if (n > 0.0 && rs.w > 0.03) {
                         // variance clipping: keep history within what the fresh samples allow
                         vec4 lo = min(blur, up) - sd * 2.5 - vec4(vec3(0.01), 0.02);
                         vec4 hi = max(blur, up) + sd * 2.5 + vec4(vec3(0.01), 0.02);
