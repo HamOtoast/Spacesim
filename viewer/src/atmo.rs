@@ -804,16 +804,14 @@ vec4 weather_at(vec3 bf) {
         w.g = mix(w.g, 0.97, clamp(max(wall, band * (1.0 - cdo)) * k, 0.0, 1.0));
         w.g = mix(w.g, 0.62, clamp(cdo * (1.0 - wall) * k, 0.0, 1.0));
         // cirrus above 1 = a solid canopy (the CDO seen from above), see cirrus()
-        // (+ the outflow: a thin canopy fraying out to ~150-250 km in fine curved streaks,
-        // lifting the sea beside the storm a little; without it the storm ended at its bands)
-        float outf = smoothstep(2.5, 4.5, x) * (1.0 - smoothstep(5.0, 8.0 + 3.0 * nz.r, x))
-            * (0.2 + 0.8 * pow(0.5 + 0.5 * cos(40.0 * so + 6.0 * nz.a), 2.0));
-        // (the canopy is the part above 1: added to a shield below 1, the outflow never got there)
-        float can = max(max(1.0 - smoothstep(3.0, 6.5 + 2.0 * nz.b, x), band * 0.7), 0.45 * outf) * k * (1.0 - eye);
-        // (ramped in: switching straight to 1 + can turned the ordinary cirrus fully on at
-        // the outflow's edge, a hard circle around the storm)
-        float cb = max(w.b, ci);
-        w.b = max(cb + can, mix(cb, 1.0 + can, smoothstep(0.0, 0.2, can)));
+        // (+ the outflow: thin cirrus combed into fine curved streaks out to ~150-250 km.
+        // It raises the ordinary cirrus coverage, so it frays into separate wisps like the
+        // real thing; fed into the canopy channel it came out a uniform milky sheet ending
+        // in a smooth arc)
+        float outf = smoothstep(2.5, 4.5, x) * (1.0 - smoothstep(4.5, 7.0 + 4.0 * nz.r, x))
+            * pow(0.5 + 0.5 * cos(40.0 * so + 6.0 * nz.a), 2.0);
+        w.b = max(max(w.b, ci), 0.9 * outf * k)
+            + max(1.0 - smoothstep(3.0, 6.5 + 2.0 * nz.b, x), band * 0.7) * k * (1.0 - eye);
         // (+ a stratiform base between the bands: a clear moat made the storm a donut)
         w.a = max(w.a, cdo * 0.85 * k + band * 0.8 * k + 0.35 * k * (1.0 - smoothstep(4.0, 12.0, x)));
         // the eye: clear (only low cloud debris), down to the sea
