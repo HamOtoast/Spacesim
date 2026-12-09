@@ -858,10 +858,10 @@ float tc_outflow(vec3 bf) {
         // (density in narrow ridges, clear sea between: as a broad ridge the sheet came out
         // an even milky haze; ISS photos show separate streaks over ~30-50% of the area)
         // (averaged over a short run along the streak, so it's silky lengthwise: thresholding
-        // one sample turned the noise's fine octaves into a sugary stipple; a gentle ~200 km
-        // warp varies the spacing. At 0.045 / 2.5 the averaging and warp destroyed the
-        // stretch and the streaks became an isotropic cellular net)
-        vec3 sq = vec3(so * 1.6 + 0.5 * nz.a + 0.6 * (nf.g - 0.47), log(max(x, 1.0)) * 0.12, float(i) * 1.7);
+        // one sample turned the noise's fine octaves into a sugary stipple. No extra warp:
+        // nf.g varies every ~25 km, and even a 0.6 shift by it scrambled the streaks into
+        // an isotropic cellular net)
+        vec3 sq = vec3(so * 1.6 + 0.5 * nz.a, log(max(x, 1.0)) * 0.12, float(i) * 1.7);
         float sn = (noise3(sq).g + noise3(sq + vec3(0.0, 0.012, 0.0)).g + noise3(sq - vec3(0.0, 0.012, 0.0)).g) / 3.0;
         // (the top ~25% of the noise, stretched ~13:1 along the spiral: a ridge at 0.47, the
         // channel's median, was dense almost everywhere with speckled dark gaps)
