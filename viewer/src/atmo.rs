@@ -1138,7 +1138,7 @@ float cloud_density(vec3 p, float fp) {
         // aliased into stair-steps at reduced cloud resolution)
         // (0.18: at 0.3 the rims faded over several pixels from 8-30 km, edge sharpness
         // ~0.01 against ~0.03 in photos)
-        er = smoothstep(0.0, 0.18, er);   // smooth, rounded surfaces (like a subdivided mesh), no crumbs
+        er = smoothstep(0.0, 0.3, er);   // smooth, rounded surfaces (like a subdivided mesh), no crumbs
         // resolved up close, a cumulus is far denser than its area average:
         // sharp edges and bright, solid-looking domes instead of soft smoke
         d = mix(er * 2.2, d * 0.82, fd);
@@ -1270,7 +1270,7 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
                     // distant bases drew straight dark streaks along the horizon
                     * (1.0 + 2.0 * smoothstep(15.0, 70.0, t) * float(!above));
             // (sunlit tops of real cumulus sit at the white point: 245-255 in a photo)
-            vec3 S = sunc * ms * powder * 8.0 + amb;
+            vec3 S = sunc * ms * powder * (above ? 10.0 : 8.0) + amb;   // (from above x10: tops never reached the clip, 0% at 250+ vs 0.5-3% in photos)
             float tr = exp(-ext * dt);
             float w = T * (1.0 - tr);
             // aerial perspective between where the ray entered the cloud layer and this
