@@ -938,7 +938,7 @@ float cloud_density(vec3 p, float fp) {
         // threshold rises with height: flat bases, rounded (cauliflower) domes
         float near = 1.0 - smoothstep(0.06, 0.4, fp);
         // (- 0.08 near: the deep erosion up close eats volume the far LOD keeps)
-        float thr = 0.98 - covs * 0.8 + mix(0.55 * hr * hr * (1.0 - 0.45 * grow * conv), 0.25 * hr, sc) + 0.08 * fw - 0.08 * near;
+        float thr = 0.98 - covs * 0.8 + mix(0.55 * hr * hr * (1.0 - 0.45 * grow * conv) + 0.3 * grow * conv * smoothstep(0.7, 1.0, hr), 0.25 * hr, sc) + 0.08 * fw - 0.08 * near;
         // small cumulus have crisp edges: a narrow ramp
         // resolved up close the body ramps in gently (a density gradient from rim
         // to core), so the detail noise below can carve whole cauliflower lobes
@@ -1059,7 +1059,7 @@ vec4 march_clouds(vec3 ro, vec3 rd, float c0, float c1, float jitter, out float 
         vec4 w1 = weather_at(wind_pos(ro + rd * (c0 + len)));
         float fr = max(w0.a, w1.a) * min(atm_mie.w, 1.5);
         float ty = max(w0.g, w1.g);
-        if (fr < 0.02 && ty < 0.4) {
+        if (fr < 0.02 && ty < 0.08) {   // (above that, cumulus can tower to ~10 km: the skip sliced their tops flat)
             vec3 g0 = (atm_body * vec4(ro + rd * c0, 0.0)).xyz, g1 = (atm_body * vec4(ro + rd * (c0 + len), 0.0)).xyz;
             float lm = max(climate_at(g0).r, climate_at(g1).r) * 6.0 * 0.9;
             float tl = sphere_hit(ro, rd, atm_a.x + 3.9 + lm + 0.3).x;
