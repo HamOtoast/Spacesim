@@ -1830,6 +1830,8 @@ pub struct Atmospheres {
     current: usize,
     history: Option<CloudHistory>,
     frame: u32,
+    /// frames the camera has held still (clouds settle instead of shimmering)
+    still: u32,
     black: TextureId,
     /// terrain / climate map (climate_map) and a neutral stand-in for other bodies
     climate: TextureId,
@@ -1934,7 +1936,7 @@ impl Atmospheres {
         let probe_pipeline = mk_pipe(ctx, FS_PROBE, IMAGES.iter().map(|s| s.to_string()).collect(), f4s(&[]));
         let pt = ctx.new_render_texture(TextureParams { width: 1, height: 1, format: TextureFormat::RGBA8, ..Default::default() });
         let probe = (pt, ctx.new_render_pass(pt, None));
-        Self { pipeline, vb, ib, weather, cnoise, luts: HashMap::new(), albedo: HashMap::new(), asset_dir: asset_dir.map(|p| p.to_path_buf()), cloud_pipeline, resolve_pipeline, probe_pipeline, probe, shade: 1.0, exp_scale: 1.0, targets: None, current: 0, history: None, frame: 0, black, climate, neutral }
+        Self { pipeline, vb, ib, weather, cnoise, luts: HashMap::new(), albedo: HashMap::new(), asset_dir: asset_dir.map(|p| p.to_path_buf()), cloud_pipeline, resolve_pipeline, probe_pipeline, probe, shade: 1.0, exp_scale: 1.0, targets: None, current: 0, history: None, frame: 0, still: 0, black, climate, neutral }
     }
 
     /// `<name>_color.jpg` of body `b` as an equirectangular texture (u = 0 at
@@ -2100,6 +2102,14 @@ impl Atmospheres {
                 // (0.12 when steady: ~8 jittered frames averaged per pixel, as production
                 // volumetric clouds do; at 0.3 the march's per-pixel grain stayed visible)
                 weight = if dt > 20.0 { 0.8 } else if dt > 2.0 { 0.5 } else if jump > 0.5 { 0.25 } else { 0.08 };
+                // a still camera: after a few dozen frames, settle into a ~50-frame
+                // average so the march's per-frame noise no longer shimmers at the edges
+                // (the clouds' own drift is far below a pixel per frame)
+                let moved = jump > 0.002 || (h.f[0] - vf[0]).abs() + (h.f[1] - vf[1]).abs() + (h.f[2] - vf[2]).abs() > 1e-5;
+                self.still = if moved || dt > 0.5 { 0 } else { self.still.saturating_add(1) };
+                if self.still > 32 {
+                    weight = weight.min(0.02);
+                }
                 pcam = [h.cam[0], h.cam[1], h.cam[2], 1.0];
                 (pf, pr, pu) = (h.f, h.r, h.u);
             }
