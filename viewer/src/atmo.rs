@@ -1038,7 +1038,7 @@ float light_od(vec3 p, float fp) {
     // (x1.5: the light path through a cumulus is denser than the view's smoothed
     // density; at x1 the flanks facing away from the sun stayed nearly as white as
     // the sunlit tops seen from above)
-    return od * SIGMA * 1.5;
+    return od * SIGMA * 1.2;
 }
 
 // raymarch the cloud layer between c0 and c1: rgb luminance, a transmittance
